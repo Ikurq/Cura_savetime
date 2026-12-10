@@ -4,13 +4,15 @@ import android.content.Context
 import android.content.SharedPreferences
 import jp.cura.savetime.model.DecisionSource
 import jp.cura.savetime.model.UnlockEvaluationResult
+import java.util.TimeZone
 
 /**
  * 1日回数制限＋理由審査＋高摩擦待機を強制する解除ゲートキーパー（スレッドセーフ）
  */
 class UnlockGatekeeperManager(
     private val prefs: SharedPreferences? = null,
-    val maxDailyUnlocks: Int = DEFAULT_MAX_DAILY_UNLOCKS
+    val maxDailyUnlocks: Int = DEFAULT_MAX_DAILY_UNLOCKS,
+    private val timeZone: TimeZone = TimeZone.getDefault()
 ) {
     companion object {
         const val PREFS_NAME = "cura_unlock_gatekeeper_prefs"
@@ -64,7 +66,7 @@ class UnlockGatekeeperManager(
     }
 
     private fun ensureLogicalDayCurrentLocked(nowMs: Long) {
-        val currentLogicalDay = DailyGoalManager.getLogicalDayStartMs(nowMs)
+        val currentLogicalDay = DailyGoalManager.getLogicalDayStartMs(nowMs, timeZone = timeZone)
         if (lastResetLogicalDayMs < currentLogicalDay) {
             lastResetLogicalDayMs = currentLogicalDay
             usedUnlocksToday = 0

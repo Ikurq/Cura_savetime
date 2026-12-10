@@ -26,7 +26,7 @@ class UnlockGatekeeperManagerTest {
 
     @Before
     fun setUp() {
-        gatekeeper = UnlockGatekeeperManager(prefs = null, maxDailyUnlocks = 2)
+        gatekeeper = UnlockGatekeeperManager(prefs = null, maxDailyUnlocks = 2, timeZone = tz)
     }
 
     @Test
