@@ -188,46 +188,6 @@
                     android:textSize="11sp" />
             </LinearLayout>
 
-            <LinearLayout
-                android:id="@+id/layoutAccessibilityBanner"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="10dp"
-                android:background="@drawable/bg_tactical_card"
-                android:orientation="vertical"
-                android:padding="12dp"
-                android:visibility="gone">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:text="@string/accessibility_required_title"
-                    android:textColor="@color/accent_amber"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="@string/accessibility_required_desc"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="11.5sp" />
-
-                <Button
-                    android:id="@+id/btnGrantAccessibility"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginTop="8dp"
-                    android:backgroundTint="@color/accent_amber"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:text="@string/grant_accessibility"
-                    android:textColor="@color/bg_void"
-                    android:textSize="11sp" />
-            </LinearLayout>
-
             <!-- ========================================================= -->
             <!-- TAB 1: HOME / DASHBOARD (ファーストビュー最優先)              -->
             <!-- ========================================================= -->

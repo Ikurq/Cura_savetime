@@ -52,7 +52,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * フォアグラウンドアプリの連続使用時間と日次使用量を常駐監視し、
- * ユーザー補助 + UsageStatsManager ハイブリッド構成で自律停止を行うサービス
+ * UsageStatsManager ベースの省電力適応ポーリングで自律停止を行うサービス
  */
 class UsageMonitorService : Service() {
 
@@ -63,6 +63,12 @@ class UsageMonitorService : Service() {
         const val NOTIFICATION_ID_DAILY_BUDGET = 1003
         const val ACTION_STATE_CHANGED = "jp.cura.savetime.ACTION_STATE_CHANGED"
         const val ACTION_STOP_SERVICE = "jp.cura.savetime.ACTION_STOP_SERVICE"
+
+        private const val USAGE_POLL_NORMAL_INTERVAL_MS = 2000L
+        private const val USAGE_POLL_BLOCKED_INTERVAL_MS = 500L
+        private const val SCREEN_OFF_DELAY_MS = 3000L
+        private const val HISTORY_REFRESH_INTERVAL_MS = 120_000L
+        private const val AI_EVAL_COOLDOWN_MS = 15 * 60_000L
 
         val dynamicIgnoredPackages: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
             addAll(
@@ -92,19 +98,6 @@ class UsageMonitorService : Service() {
         @Volatile
         var activeInstance: UsageMonitorService? = null
             internal set
-
-        @Volatile
-        private var lastAccessibilityEventTime: Long = 0L
-
-        fun notifyAppForeground(packageName: String, appName: String, timestampMs: Long, isLauncher: Boolean) {
-            lastAccessibilityEventTime = timestampMs
-            if (isLauncher) {
-                dynamicIgnoredPackages.add(packageName)
-                tracker.ignoredPackages = dynamicIgnoredPackages.toSet()
-            }
-            tracker.onAppForeground(packageName, appName, timestampMs)
-            activeInstance?.onAppSwitchedImmediate(packageName, appName, timestampMs)
-        }
 
         fun refreshIgnoredPackages(context: Context) {
             val store = jp.cura.savetime.util.ExcludedAppsStore(context)
@@ -433,8 +426,9 @@ class UsageMonitorService : Service() {
                     }
 
                     val finalResult = unlockGatekeeper.applyAiEvaluation(aiRaw, nowMs)
-                    if (finalResult.approved && submission.targetPackage != null) {
-                        smartGraceUntilMsMap[submission.targetPackage] = nowMs + finalResult.graceMinutes * 60_000L
+                    val targetPkg = submission.targetPackage
+                    if (finalResult.approved && targetPkg != null) {
+                        smartGraceUntilMsMap[targetPkg] = nowMs + finalResult.graceMinutes * 60_000L
                     }
                     callback(finalResult)
                 } else {
@@ -444,8 +438,9 @@ class UsageMonitorService : Service() {
                         waitedSeconds = submission.waitedSeconds,
                         nowMs = nowMs
                     )
-                    if (localResult.approved && submission.targetPackage != null) {
-                        smartGraceUntilMsMap[submission.targetPackage] = nowMs + localResult.graceMinutes * 60_000L
+                    val targetPkg = submission.targetPackage
+                    if (localResult.approved && targetPkg != null) {
+                        smartGraceUntilMsMap[targetPkg] = nowMs + localResult.graceMinutes * 60_000L
                     }
                     callback(localResult)
                 }
@@ -490,6 +485,7 @@ class UsageMonitorService : Service() {
             refreshDailyUsageSnapshot(initNow)
 
             var lastUiTickTime = 0L
+            var lastUsagePollTime = 0L
             var lastAppBlockCountdownUpdateSec = -1
 
             while (isActive) {
@@ -497,15 +493,16 @@ class UsageMonitorService : Service() {
                 val screenOn = checkIsScreenInteractive()
 
                 if (!screenOn) {
-                    delay(2000L)
+                    delay(SCREEN_OFF_DELAY_MS)
                     continue
                 }
 
-                val hasAccessibility = AppDetectorAccessibilityService.isServiceConnected
                 val hasActiveBlock = appLimitManager.hasAnyActiveBlock(now)
+                val pollInterval = if (hasActiveBlock) USAGE_POLL_BLOCKED_INTERVAL_MS else USAGE_POLL_NORMAL_INTERVAL_MS
 
-                if (!hasAccessibility || tracker.getCurrentSession() == null) {
-                    val lookbackStart = (now - 3000L).coerceAtLeast(lastProcessedEventTimestamp.coerceAtLeast(now - 60_000L))
+                if (now - lastUsagePollTime >= pollInterval) {
+                    lastUsagePollTime = now
+                    val lookbackStart = (now - 5000L).coerceAtLeast(lastProcessedEventTimestamp.coerceAtLeast(now - 60_000L))
                     pollUsageEvents(lookbackStart, now)
                 }
 
@@ -516,13 +513,7 @@ class UsageMonitorService : Service() {
 
                 lastAppBlockCountdownUpdateSec = checkForegroundAppBlock(now, lastAppBlockCountdownUpdateSec)
 
-                val loopDelay = if (hasAccessibility) {
-                    1000L
-                } else if (hasActiveBlock) {
-                    150L
-                } else {
-                    250L
-                }
+                val loopDelay = if (hasActiveBlock) USAGE_POLL_BLOCKED_INTERVAL_MS else 1000L
                 delay(loopDelay)
             }
         }
@@ -543,7 +534,7 @@ class UsageMonitorService : Service() {
             showThresholdAlertNotification(alert)
         }
 
-        if (now - lastHistoryRefreshMs >= 60_000L) {
+        if (now - lastHistoryRefreshMs >= HISTORY_REFRESH_INTERVAL_MS) {
             refreshDailyUsageSnapshot(now)
         } else {
             updateLiveBudgetSnapshot(now)
@@ -809,12 +800,12 @@ class UsageMonitorService : Service() {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
         val hour = cal.get(Calendar.HOUR_OF_DAY)
 
-        // 1. Gemini AI スマート評価（APIキー設定時・10分クールダウン）
+        // 1. Gemini AI スマート評価（APIキー設定時・15分クールダウン）
         if (dailyHistoryManager.isAiAutoStopEnabled &&
             geminiClient.isConfigured() &&
             !isAiEvalInFlight &&
             !smartStopPolicy.isEssentialApp(pkg) &&
-            (nowMs - lastAiEvaluationMs >= 10 * 60_000L) &&
+            (nowMs - lastAiEvaluationMs >= AI_EVAL_COOLDOWN_MS) &&
             (budgetStatus.usageRatio >= 0.50 || fgSession.continuousDurationMs >= 10 * 60_000L)
         ) {
             isAiEvalInFlight = true
