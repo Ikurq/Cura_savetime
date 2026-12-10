@@ -217,7 +217,7 @@ class AppLimitManagerTest {
         val unlockTime = 1_000_000_000L
         appLimitManager.recordAppEmergencyUnlock("com.twitter.android", nowMs = unlockTime)
 
-        // 緊急解除後4分 (クールダウン以内)
+        // 解除後4分 (クールダウン以内)
         val fourMinutesLater = unlockTime + 4 * 60 * 1000L
         assertNull(
             appLimitManager.shouldTriggerAppLimitLock(
@@ -227,7 +227,7 @@ class AppLimitManagerTest {
             )
         )
 
-        // 緊急解除後6分 (クールダウン後)
+        // 解除後6分 (クールダウン後)
         val sixMinutesLater = unlockTime + 6 * 60 * 1000L
         assertNotNull(
             appLimitManager.shouldTriggerAppLimitLock(
@@ -345,5 +345,38 @@ class AppLimitManagerTest {
 
         assertTrue(appLimitManager.isAppBlocked(xPkg, now))
         assertFalse(appLimitManager.isAppBlocked(ytPkg, now)) // YouTubeはブロックされない
+    }
+
+    @Test
+    fun testDailyLimitMinutes_triggersWhenTodayTotalReachedEvenIfContinuousShort() {
+        val config = AppLimitConfig(
+            packageName = "com.google.android.youtube",
+            appName = "YouTube",
+            limitMinutes = 0L, // 連続制限なし
+            dailyLimitMinutes = 30L, // 1日累計30分上限
+            blockDurationSeconds = 300
+        )
+        appLimitManager.setLimit(config)
+
+        val now = 1_000_000_000L
+        // 連続1分だが1日累計29分 -> 未到達
+        assertNull(
+            appLimitManager.shouldTriggerAppLimitLock(
+                packageName = "com.google.android.youtube",
+                continuousDurationMs = 60_000L,
+                nowMs = now,
+                todayAppDurationMs = 29 * 60_000L
+            )
+        )
+
+        // 連続1分でも1日累計30分到達 -> 発動
+        val triggered = appLimitManager.shouldTriggerAppLimitLock(
+            packageName = "com.google.android.youtube",
+            continuousDurationMs = 60_000L,
+            nowMs = now,
+            todayAppDurationMs = 30 * 60_000L
+        )
+        assertNotNull(triggered)
+        assertEquals(30L, triggered?.dailyLimitMinutes)
     }
 }

@@ -1,6 +1,7 @@
 package jp.cura.savetime
 
 import android.app.AppOpsManager
+import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -30,9 +31,16 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import jp.cura.savetime.ai.GeminiAdvisorClient
 import jp.cura.savetime.databinding.ActivityMainBinding
+import jp.cura.savetime.limiter.SmartStopPolicy
 import jp.cura.savetime.manager.DailyGoalManager
+import jp.cura.savetime.manager.DailyUsageHistoryManager
 import jp.cura.savetime.manager.ScreenLockManager
+import jp.cura.savetime.manager.UnlockGatekeeperManager
+import jp.cura.savetime.model.AppLimitConfig
+import jp.cura.savetime.model.DailyCalibrationPlan
+import jp.cura.savetime.model.PaceLevel
 import jp.cura.savetime.model.TimelineEntry
 import jp.cura.savetime.service.UsageMonitorService
 import jp.cura.savetime.tracker.TimelineGraphCalculator
@@ -56,10 +64,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ghostAppsStore: GhostAppsStore
     private lateinit var screenLockManager: ScreenLockManager
     private lateinit var appLimitManager: jp.cura.savetime.manager.AppLimitManager
+    private lateinit var dailyHistoryManager: DailyUsageHistoryManager
+    private lateinit var geminiClient: GeminiAdvisorClient
+    private lateinit var unlockGatekeeper: UnlockGatekeeperManager
+    private val smartStopPolicy = SmartStopPolicy()
+
     private var currentTabIndex: Int = 0
     private var isMicroLogExpanded: Boolean = false
     private var isUpdatingSwitchUi: Boolean = false
+    private var isUpdatingGoalSpinner: Boolean = false
     private var pendingServiceState: Boolean? = null
+
+    private var activeGoalPresetMinutes: List<Long> = listOf(0L, 60L, 90L, 120L, 150L, 180L, 240L, 300L)
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -76,18 +92,114 @@ class MainActivity : AppCompatActivity() {
         ghostAppsStore = GhostAppsStore(this)
         screenLockManager = ScreenLockManager.fromContext(this)
         appLimitManager = jp.cura.savetime.manager.AppLimitManager.fromContext(this)
+        dailyHistoryManager = DailyUsageHistoryManager.fromContext(this)
+        geminiClient = GeminiAdvisorClient.fromContext(this)
+        unlockGatekeeper = UnlockGatekeeperManager.fromContext(this)
         UsageMonitorService.refreshIgnoredPackages(this)
+
         binding.switchAutoGameGhost.isChecked = ghostAppsStore.isAutoDetectGameCategoryEnabled()
         binding.switchIntervalLock.isChecked = screenLockManager.isIntervalLockEnabled
         binding.switchNightLock.isChecked = screenLockManager.isNightLockEnabled
+        binding.switchSmartDailyStop.isChecked = dailyHistoryManager.isSmartStopEnabled
+        binding.switchAiAutoStop.isChecked = dailyHistoryManager.isAiAutoStopEnabled
+        binding.switchStrictLock.isChecked = unlockGatekeeper.isStrictLockEnabled
+
+        setupSmartLimiterAndGeminiInputs()
         setupListeners()
         binding.hudFlavorText.isSelected = true
         binding.bottomNavigation.selectedItemId = R.id.nav_home
         requestNotificationPermissionIfNeeded()
 
-        // 初回起動時に使用状況アクセス権限があれば自動的に常駐サービスを開始
-        if (hasUsageStatsPermission() && !UsageMonitorService.isRunning) {
-            startMonitorService()
+        if (hasUsageStatsPermission()) {
+            if (!UsageMonitorService.isRunning) {
+                startMonitorService()
+            }
+            if (UsageMonitorService.latestSevenDaySummaries.isEmpty()) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                    dailyHistoryManager.refreshFromUsageStats(
+                        context = this@MainActivity,
+                        usageStatsManager = usm,
+                        ignoredPackages = excludedAppsStore.getExcludedPackages()
+                    )
+                    UsageMonitorService.latestSevenDaySummaries = dailyHistoryManager.getAllSummaries()
+                    withContext(Dispatchers.Main) {
+                        updateUiState()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setupSmartLimiterAndGeminiInputs() {
+        refreshGoalPresetSpinner()
+
+        binding.spinnerGeminiModel.adapter = createDarkSpinnerAdapter(GeminiAdvisorClient.AVAILABLE_MODELS)
+        val savedModel = GeminiAdvisorClient.loadModel(this)
+        val modelIdx = GeminiAdvisorClient.AVAILABLE_MODELS.indexOf(savedModel).takeIf { it >= 0 } ?: 0
+        binding.spinnerGeminiModel.setSelection(modelIdx)
+
+        val savedKey = GeminiAdvisorClient.loadApiKey(this)
+        if (savedKey.isNotBlank()) {
+            binding.etGeminiApiKey.setText(savedKey)
+        }
+        updateGeminiStatusText()
+    }
+
+    private fun refreshGoalPresetSpinner() {
+        val basePresets = listOf(0L, 60L, 90L, 120L, 150L, 180L, 240L, 300L)
+        val currentCustom = dailyHistoryManager.customGoalMinutes
+        val isCustom = dailyHistoryManager.isCustomGoalEnabled
+        activeGoalPresetMinutes = if (isCustom && currentCustom > 0L && !basePresets.contains(currentCustom)) {
+            basePresets + currentCustom
+        } else {
+            basePresets
+        }
+
+        val goalLabels = activeGoalPresetMinutes.map { mins ->
+            if (mins == 0L) {
+                "自動 (先週実績から10%削減)"
+            } else {
+                val h = mins / 60L
+                val m = mins % 60L
+                val suffix = when {
+                    h > 0L && m > 0L -> "${h}時間${m}分"
+                    h > 0L -> "${h}時間"
+                    else -> "${m}分"
+                }
+                if (basePresets.contains(mins)) "${mins}分/日 ($suffix)" else "カスタム: ${mins}分/日 ($suffix)"
+            }
+        }
+
+        isUpdatingGoalSpinner = true
+        try {
+            binding.spinnerDailyGoalPreset.adapter = createDarkSpinnerAdapter(goalLabels)
+            val targetIdx = if (!isCustom) {
+                0
+            } else {
+                activeGoalPresetMinutes.indexOf(currentCustom).takeIf { it >= 0 } ?: 0
+            }
+            binding.spinnerDailyGoalPreset.setSelection(targetIdx, false)
+        } finally {
+            binding.spinnerDailyGoalPreset.post {
+                isUpdatingGoalSpinner = false
+            }
+        }
+    }
+
+    private fun updateGeminiStatusText(overrideMessage: String? = null) {
+        if (overrideMessage != null) {
+            binding.tvGeminiStatus.text = overrideMessage
+            return
+        }
+        val configured = geminiClient.isConfigured()
+        val model = GeminiAdvisorClient.loadModel(this)
+        if (configured) {
+            binding.tvGeminiStatus.text = "ステータス: 設定済み ($model) - AIスマート停止・解除審査が有効"
+            binding.tvGeminiStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_lime))
+        } else {
+            binding.tvGeminiStatus.text = "ステータス: 未設定（ローカルスマート判定・高摩擦審査で稼働中）"
+            binding.tvGeminiStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
         }
     }
 
@@ -187,24 +299,68 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnHeroBlock30s.setOnClickListener {
-            triggerThirtySecondBlock()
+        binding.btnHeroBlock30s.setOnClickListener { triggerThirtySecondBlock() }
+        binding.btnHeroSleep1h.setOnClickListener { triggerOneHourSleepBlock() }
+        binding.tvHeroCuraMessage.setOnClickListener { showTapSummaryInHero() }
+        binding.btnQuickBlock30s.setOnClickListener { triggerThirtySecondBlock() }
+        binding.btnQuickSleep1h.setOnClickListener { triggerOneHourSleepBlock() }
+        binding.btnAiCalibratePlan.setOnClickListener { runAiCalibration() }
+
+        binding.switchSmartDailyStop.setOnCheckedChangeListener { _, isChecked ->
+            dailyHistoryManager.isSmartStopEnabled = isChecked
+            UsageMonitorService.shouldReloadSmartLimiterSettings = true
         }
 
-        binding.btnHeroSleep1h.setOnClickListener {
-            triggerOneHourSleepBlock()
+        binding.switchAiAutoStop.setOnCheckedChangeListener { _, isChecked ->
+            dailyHistoryManager.isAiAutoStopEnabled = isChecked
+            UsageMonitorService.shouldReloadSmartLimiterSettings = true
         }
 
-        binding.tvHeroCuraMessage.setOnClickListener {
-            showTapSummaryInHero()
+        binding.switchStrictLock.setOnCheckedChangeListener { _, isChecked ->
+            unlockGatekeeper.isStrictLockEnabled = isChecked
+            UsageMonitorService.shouldReloadGatekeeperSettings = true
         }
 
-        binding.btnQuickBlock30s.setOnClickListener {
-            triggerThirtySecondBlock()
+        binding.spinnerDailyGoalPreset.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (isUpdatingGoalSpinner) return
+                val chosen = activeGoalPresetMinutes.getOrElse(position) { 0L }
+                if (chosen == 0L) {
+                    dailyHistoryManager.isCustomGoalEnabled = false
+                } else {
+                    dailyHistoryManager.isCustomGoalEnabled = true
+                    dailyHistoryManager.customGoalMinutes = chosen
+                }
+                UsageMonitorService.latestBudgetStatus = null
+                UsageMonitorService.shouldReloadSmartLimiterSettings = true
+                renderDailyBudgetSection()
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
         }
 
-        binding.btnQuickSleep1h.setOnClickListener {
-            triggerOneHourSleepBlock()
+        binding.btnSaveGeminiConfig.setOnClickListener {
+            saveGeminiConfigFromInputs()
+            Toast.makeText(this, "Gemini API設定を保存しました", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnTestGeminiConnection.setOnClickListener {
+            saveGeminiConfigFromInputs()
+            binding.btnTestGeminiConnection.isEnabled = false
+            binding.btnTestGeminiConnection.text = "確認中..."
+            lifecycleScope.launch {
+                val (ok, msg) = geminiClient.testConnection()
+                binding.btnTestGeminiConnection.isEnabled = true
+                binding.btnTestGeminiConnection.text = "接続テスト"
+                binding.tvGeminiStatus.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (ok) R.color.accent_lime else R.color.accent_crimson
+                    )
+                )
+                updateGeminiStatusText("ステータス: $msg")
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.tvMicroLogHeader.setOnClickListener {
@@ -213,14 +369,8 @@ class MainActivity : AppCompatActivity() {
             renderTimelineList()
         }
 
-        binding.btnAddExclusion.setOnClickListener {
-            showAppExclusionPickerDialog()
-        }
-
-        binding.btnCheckUpdate.setOnClickListener {
-            checkForAppUpdate()
-        }
-
+        binding.btnAddExclusion.setOnClickListener { showAppExclusionPickerDialog() }
+        binding.btnCheckUpdate.setOnClickListener { checkForAppUpdate() }
         binding.btnZoom24h.setOnClickListener { applyTimelineZoom(86_400) }
         binding.btnZoom6h.setOnClickListener { applyTimelineZoom(21_600) }
         binding.btnZoom1h.setOnClickListener { applyTimelineZoom(3_600) }
@@ -246,27 +396,146 @@ class MainActivity : AppCompatActivity() {
             UsageMonitorService.shouldReloadScreenLockSettings = true
         }
 
-        binding.btnAddAppLimit.setOnClickListener {
-            showAddAppLimitPickerDialog()
-        }
-
-        binding.btnAddGhostApp.setOnClickListener {
-            showGhostAppPickerDialog()
-        }
-
-        binding.btnCopyAiPrompt.setOnClickListener {
-            copyAiPromptToClipboard()
-        }
-
-        binding.btnEditDialogueJson.setOnClickListener {
-            showEditDialogueJsonDialog()
-        }
-
+        binding.btnAddAppLimit.setOnClickListener { showAddAppLimitPickerDialog() }
+        binding.btnAddGhostApp.setOnClickListener { showGhostAppPickerDialog() }
+        binding.btnCopyAiPrompt.setOnClickListener { copyAiPromptToClipboard() }
+        binding.btnEditDialogueJson.setOnClickListener { showEditDialogueJsonDialog() }
         binding.btnQuickSettings.setOnClickListener {
             binding.bottomNavigation.selectedItemId = R.id.nav_settings
         }
     }
 
+    private fun saveGeminiConfigFromInputs() {
+        val key = binding.etGeminiApiKey.text?.toString().orEmpty().trim()
+        val modelPos = binding.spinnerGeminiModel.selectedItemPosition.coerceIn(GeminiAdvisorClient.AVAILABLE_MODELS.indices)
+        val model = GeminiAdvisorClient.AVAILABLE_MODELS[modelPos]
+        GeminiAdvisorClient.saveConfig(this, key, model)
+        geminiClient = GeminiAdvisorClient.fromContext(this)
+        UsageMonitorService.shouldReloadGeminiSettings = true
+        updateGeminiStatusText()
+    }
+
+    private fun runAiCalibration() {
+        if (!geminiClient.isConfigured()) {
+            AlertDialog.Builder(this)
+                .setTitle("Gemini APIキー未設定")
+                .setMessage("設定タブの「SMART_DAILY_LIMITER」からGemini APIキーを設定すると、直近7日間の傾向分析と制限プランの自動最適化を利用できます。")
+                .setPositiveButton("設定を開く") { _, _ ->
+                    binding.bottomNavigation.selectedItemId = R.id.nav_settings
+                }
+                .setNegativeButton("閉じる", null)
+                .show()
+            return
+        }
+
+        binding.btnAiCalibratePlan.isEnabled = false
+        binding.btnAiCalibratePlan.text = "Gemini AIで7日間の利用傾向を分析中..."
+        val nowMs = System.currentTimeMillis()
+        val logicalDay = DailyGoalManager.getLogicalDayStartMs(nowMs)
+        val goalMin = dailyHistoryManager.getEffectiveDailyGoalSeconds(this) / 60L
+
+        lifecycleScope.launch {
+            val history = withContext(Dispatchers.IO) {
+                val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                dailyHistoryManager.refreshFromUsageStats(
+                    context = this@MainActivity,
+                    usageStatsManager = usm,
+                    nowMs = nowMs,
+                    ignoredPackages = excludedAppsStore.getExcludedPackages(),
+                    liveTodayTotalSec = UsageMonitorService.tracker.getTodayTotalPhoneUsageSeconds(nowMs)
+                )
+                dailyHistoryManager.getPastDaysSummaries(logicalDay, 7)
+            }
+            val todaySummary = dailyHistoryManager.getSummaryForDay(logicalDay)
+            val plan = geminiClient.calibrateDailyPlan(history, goalMin, todaySummary)
+
+            binding.btnAiCalibratePlan.isEnabled = true
+            binding.btnAiCalibratePlan.text = "Gemini AIで直近7日の傾向を診断・最適化"
+
+            if (plan == null) {
+                Toast.makeText(this@MainActivity, "AI分析に失敗しました。APIキーと通信状態を確認してください", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+
+            showCalibrationPlanDialog(plan)
+        }
+    }
+
+    private fun showCalibrationPlanDialog(plan: DailyCalibrationPlan) {
+        val sb = StringBuilder()
+        sb.appendLine("【AI分析コメント】")
+        sb.appendLine(plan.summaryComment)
+        sb.appendLine()
+        sb.appendLine("【推奨1日目標】 ${plan.recommendedDailyGoalMinutes}分/日")
+        if (plan.suggestedAppCaps.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("【要注意アプリの推奨上限】")
+            plan.suggestedAppCaps.forEach { cap ->
+                sb.appendLine("・${cap.appName}: 1日${cap.recommendedDailyMinutes}分 / 連続${cap.recommendedSessionMinutes}分 (${cap.reason})")
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Gemini AI 日次最適化プラン")
+            .setMessage(sb.toString().trim())
+            .setPositiveButton("このプランを適用") { _, _ ->
+                applyCalibrationPlan(plan)
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun applyCalibrationPlan(plan: DailyCalibrationPlan) {
+        dailyHistoryManager.isCustomGoalEnabled = true
+        dailyHistoryManager.customGoalMinutes = plan.recommendedDailyGoalMinutes
+        dailyHistoryManager.lastCalibrationComment = plan.summaryComment
+        UsageMonitorService.latestBudgetStatus = null
+        UsageMonitorService.shouldReloadSmartLimiterSettings = true
+        refreshGoalPresetSpinner()
+
+        lifecycleScope.launch {
+            val installedApps = withContext(Dispatchers.IO) {
+                AppNameResolver.getLaunchableApps(this@MainActivity)
+            }
+            val installedPkgSet = installedApps.map { it.first }.toHashSet()
+
+            plan.suggestedAppCaps.forEach { cap ->
+                val cleanName = cap.appName.trim()
+                val explicitPkg = cap.packageName.trim().takeIf { it.isNotBlank() && installedPkgSet.contains(it) }
+                val resolvedPkg = explicitPkg ?: if (cleanName.isNotBlank()) {
+                    installedApps.firstOrNull { it.second.equals(cleanName, ignoreCase = true) }?.first
+                        ?: installedApps.firstOrNull { it.second.contains(cleanName, ignoreCase = true) }?.first
+                } else {
+                    null
+                }
+
+                if (!resolvedPkg.isNullOrBlank() &&
+                    resolvedPkg != packageName &&
+                    !smartStopPolicy.isEssentialApp(resolvedPkg)
+                ) {
+                    val existing = appLimitManager.getLimit(resolvedPkg)
+                    val displayName = cleanName.ifBlank { AppNameResolver.resolveAppName(this@MainActivity, resolvedPkg) }
+                    appLimitManager.setLimit(
+                        AppLimitConfig(
+                            packageName = resolvedPkg,
+                            appName = displayName,
+                            limitMinutes = cap.recommendedSessionMinutes,
+                            blockDurationSeconds = existing?.blockDurationSeconds ?: 300,
+                            isEnabled = true,
+                            dailyLimitMinutes = cap.recommendedDailyMinutes
+                        )
+                    )
+                }
+            }
+            UsageMonitorService.shouldReloadAppLimitSettings = true
+            Toast.makeText(
+                this@MainActivity,
+                "目標${plan.recommendedDailyGoalMinutes}分・アプリ制限を適用しました",
+                Toast.LENGTH_LONG
+            ).show()
+            updateUiState()
+        }
+    }
 
     private fun switchTab(tabIndex: Int) {
         currentTabIndex = tabIndex
@@ -280,7 +549,6 @@ class MainActivity : AppCompatActivity() {
         val nav = binding.bottomNavigation
         val bulge = binding.navBulgeCircle
 
-        // 1. 実際に表示されているメニュー項目のみを抽出
         val visibleItems = mutableListOf<Int>()
         for (i in 0 until nav.menu.size()) {
             val item = nav.menu.getItem(i)
@@ -298,14 +566,12 @@ class MainActivity : AppCompatActivity() {
             val itemWidth = totalWidth / visibleCount
             val targetX = (itemWidth * index) + (itemWidth / 2) - (bulge.width / 2)
 
-            // 2. 突起サークルのスライドアニメーション
             bulge.animate()
                 .translationX(targetX.toFloat())
                 .setDuration(300)
                 .setInterpolator(android.view.animation.DecelerateInterpolator())
                 .start()
 
-            // 3. アイコン・文字のリフトアップ処理（クリッピングを解除しながら上方向へ移動）
             val menuView = nav.getChildAt(0) as? android.view.ViewGroup ?: return@post
             menuView.clipChildren = false
             menuView.clipToPadding = false
@@ -326,14 +592,12 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (visibleViewIndex == index) {
-                        // 選択アイテム: アイコンを持ち上げ、ラベルもわずかに引き上げる
                         icon.animate().translationY(-64f).setDuration(300).start()
                         if (itemView.childCount > 1) {
                             val label = itemView.getChildAt(1)
                             label.animate().translationY(-12f).setDuration(300).start()
                         }
                     } else {
-                        // 非選択アイテム: 通常の基準位置へ戻す
                         icon.animate().translationY(0f).setDuration(250).start()
                         if (itemView.childCount > 1) {
                             val label = itemView.getChildAt(1)
@@ -346,7 +610,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun triggerThirtySecondBlock() {
+    private fun ensureOverlayPermissionAndService(): Boolean {
         val canDraw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Settings.canDrawOverlays(this)
         } else {
@@ -362,37 +626,23 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            return
+            return false
         }
         if (!UsageMonitorService.isRunning && hasUsageStatsPermission()) {
             startMonitorService()
         }
+        return true
+    }
+
+    private fun triggerThirtySecondBlock() {
+        if (!ensureOverlayPermissionAndService()) return
         UsageMonitorService.shouldTriggerThirtySecondBlock = true
         Toast.makeText(this, "${currentMicroAction}（30秒間ロック）を開始します", Toast.LENGTH_SHORT).show()
         refreshMicroAction(force = true)
     }
 
     private fun triggerOneHourSleepBlock() {
-        val canDraw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.canDrawOverlays(this)
-        } else {
-            true
-        }
-        if (!canDraw) {
-            Toast.makeText(this, "「他のアプリの上に重ねて表示」権限を許可してください", Toast.LENGTH_SHORT).show()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                )
-            }
-            return
-        }
-        if (!UsageMonitorService.isRunning && hasUsageStatsPermission()) {
-            startMonitorService()
-        }
+        if (!ensureOverlayPermissionAndService()) return
         UsageMonitorService.shouldTriggerOneHourSleepBlock = true
         Toast.makeText(this, "「今日は眠る」モード（1時間スマホロック）を開始します", Toast.LENGTH_SHORT).show()
     }
@@ -407,7 +657,7 @@ class MainActivity : AppCompatActivity() {
 
         val limitConfig = appLimitManager.getLimit(pkg)
         val limitActionText = if (limitConfig != null) {
-            getString(R.string.app_limit_action_sheet_edit, limitConfig.limitMinutes, limitConfig.blockDurationSeconds / 60)
+            getString(R.string.app_limit_action_sheet_edit)
         } else {
             getString(R.string.app_limit_action_sheet_new)
         }
@@ -455,7 +705,7 @@ class MainActivity : AppCompatActivity() {
         bar: jp.cura.savetime.tracker.TimelineBar?,
         inspectedSec: Int
     ) {
-        val baseHour = jp.cura.savetime.manager.DailyGoalManager.LOGICAL_DAY_BASE_HOUR
+        val baseHour = DailyGoalManager.LOGICAL_DAY_BASE_HOUR
         if (bar != null) {
             val startStr = TimelineGraphCalculator.formatSecondOfDay(bar.startSecondOfDay, baseHour)
             val endStr = TimelineGraphCalculator.formatSecondOfDay(bar.endSecondOfDay, baseHour)
@@ -479,29 +729,40 @@ class MainActivity : AppCompatActivity() {
         updateUiState()
     }
 
-    private fun showAppExclusionPickerDialog() {
-        Toast.makeText(this, "アプリ一覧を読み込み中...", Toast.LENGTH_SHORT).show()
+    private fun showLaunchableAppPicker(
+        title: String,
+        filterOut: Set<String> = emptySet(),
+        emptyMessage: String = "追加できるアプリがありません",
+        onPicked: (String, String) -> Unit
+    ) {
+        Toast.makeText(this, getString(R.string.app_limit_loading_apps), Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val allApps = withContext(Dispatchers.IO) {
                 AppNameResolver.getLaunchableApps(this@MainActivity)
             }
-            val currentExcluded = excludedAppsStore.getExcludedPackages()
-            val selectableApps = allApps.filter { !currentExcluded.contains(it.first) }
-
-            if (selectableApps.isEmpty()) {
-                Toast.makeText(this@MainActivity, "追加できるアプリがありません", Toast.LENGTH_SHORT).show()
+            val selectable = allApps.filter { !filterOut.contains(it.first) }
+            if (selectable.isEmpty()) {
+                Toast.makeText(this@MainActivity, emptyMessage, Toast.LENGTH_SHORT).show()
                 return@launch
             }
-
-            val names = selectableApps.map { it.second }.toTypedArray()
+            val names = selectable.map { it.second }.toTypedArray()
             AlertDialog.Builder(this@MainActivity)
-                .setTitle("監視から除外するアプリを選択")
+                .setTitle(title)
                 .setItems(names) { _, which ->
-                    val selected = selectableApps[which]
-                    excludePackage(selected.first, selected.second)
+                    val selected = selectable[which]
+                    onPicked(selected.first, selected.second)
                 }
-                .setNegativeButton("キャンセル", null)
+                .setNegativeButton(R.string.app_limit_cancel, null)
                 .show()
+        }
+    }
+
+    private fun showAppExclusionPickerDialog() {
+        showLaunchableAppPicker(
+            title = "監視から除外するアプリを選択",
+            filterOut = excludedAppsStore.getExcludedPackages()
+        ) { pkg, name ->
+            excludePackage(pkg, name)
         }
     }
 
@@ -512,28 +773,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showGhostAppPickerDialog() {
-        Toast.makeText(this, "アプリ一覧を読み込み中...", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val allApps = withContext(Dispatchers.IO) {
-                AppNameResolver.getLaunchableApps(this@MainActivity)
-            }
-            val currentGhost = ghostAppsStore.getGhostPackages()
-            val selectableApps = allApps.filter { !currentGhost.contains(it.first) }
-
-            if (selectableApps.isEmpty()) {
-                Toast.makeText(this@MainActivity, "追加できるアプリがありません", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-
-            val names = selectableApps.map { it.second }.toTypedArray()
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("半透明・当たり判定なしにするアプリを選択")
-                .setItems(names) { _, which ->
-                    val selected = selectableApps[which]
-                    addGhostModePackage(selected.first, selected.second)
-                }
-                .setNegativeButton("キャンセル", null)
-                .show()
+        showLaunchableAppPicker(
+            title = "半透明・当たり判定なしにするアプリを選択",
+            filterOut = ghostAppsStore.getGhostPackages()
+        ) { pkg, name ->
+            addGhostModePackage(pkg, name)
         }
     }
 
@@ -738,7 +982,6 @@ class MainActivity : AppCompatActivity() {
 
         updateServiceStatusText(effectiveRunning)
 
-        // First feed timeline data to graph so app summaries are up to date
         val timeline = UsageMonitorService.tracker.getTimeline()
         binding.timelineGraphView.setTimelineData(timeline)
 
@@ -750,7 +993,6 @@ class MainActivity : AppCompatActivity() {
         val screenSec = totalScreenMs / 1000L
         val screenContinuityStr = formatHms(screenSec)
 
-        // Calculate today's total phone usage time & today's app cumulative usage time
         val todayAppSec = UsageMonitorService.tracker.getTodayAppUsageSeconds(targetPkg)
         val todayTotalSec = UsageMonitorService.tracker.getTodayTotalPhoneUsageSeconds()
         binding.tvTodayTotalTimer.text = formatHms(todayTotalSec)
@@ -785,12 +1027,129 @@ class MainActivity : AppCompatActivity() {
             binding.tvBufferStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
         }
 
+        renderDailyBudgetSection()
         updateHeroAssistantMessage(targetAppName, todayAppSec, screenSec, todayTotalSec)
         renderTimelineList()
         renderRankingList()
         renderExclusionsList()
         renderGhostAppsList()
         renderAppLimitsList()
+    }
+
+    private fun renderDailyBudgetSection() {
+        val nowMs = System.currentTimeMillis()
+        val logicalDay = DailyGoalManager.getLogicalDayStartMs(nowMs)
+        val todayTotalSec = UsageMonitorService.tracker.getTodayTotalPhoneUsageSeconds(nowMs)
+        val goalSec = dailyHistoryManager.getEffectiveDailyGoalSeconds(this)
+        val cachedStatus = UsageMonitorService.latestBudgetStatus
+        val status = if (cachedStatus != null && cachedStatus.dailyGoalSeconds == goalSec) {
+            cachedStatus
+        } else {
+            dailyHistoryManager.computeBudgetStatus(todayTotalSec, goalSec, logicalDay)
+        }
+
+        val pct = (status.usageRatio * 100.0).toInt()
+        val goalStr = TimelineGraphCalculator.formatDurationClean(status.dailyGoalSeconds)
+        val remainStr = TimelineGraphCalculator.formatDurationClean(status.remainingSeconds)
+        binding.tvDailyBudgetSummary.text = if (status.remainingSeconds > 0L) {
+            "目標: $goalStr | 残り $remainStr (${pct}%消化)"
+        } else {
+            val overStr = TimelineGraphCalculator.formatDurationClean(status.todayTotalSeconds - status.dailyGoalSeconds)
+            "目標: $goalStr | ${overStr}超過 (${pct}%)"
+        }
+
+        val (badgeText, badgeColorRes) = when (status.paceLevel) {
+            PaceLevel.NORMAL -> "[ 通常ペース ]" to R.color.accent_lime
+            PaceLevel.CAUTION -> "[ ペース注意 ]" to R.color.accent_cyan
+            PaceLevel.WARNING -> "[ 警戒ゾーン ]" to R.color.accent_amber
+            PaceLevel.EXCEEDED -> "[ 超過・介入中 ]" to R.color.accent_crimson
+        }
+        val badgeColor = ContextCompat.getColor(this, badgeColorRes)
+        binding.tvDailyPaceBadge.text = badgeText
+        binding.tvDailyPaceBadge.setTextColor(badgeColor)
+        binding.progressDailyBudget.progress = pct.coerceIn(0, 100)
+        binding.progressDailyBudget.progressTintList = ColorStateList.valueOf(badgeColor)
+
+        val avgStr = if (status.sevenDayAvgSeconds > 0L) {
+            TimelineGraphCalculator.formatDurationClean(status.sevenDayAvgSeconds)
+        } else {
+            "計測中"
+        }
+        val yestStr = if (status.yesterdaySeconds > 0L) {
+            TimelineGraphCalculator.formatDurationClean(status.yesterdaySeconds)
+        } else {
+            "記録なし"
+        }
+        binding.tvDailyBudgetComparison.text = "7日平均: $avgStr / 昨日: $yestStr"
+
+        val interventionNote = UsageMonitorService.latestSmartInterventionReason
+            .ifBlank { dailyHistoryManager.lastCalibrationComment }
+        if (interventionNote.isNotBlank()) {
+            binding.tvLastSmartIntervention.visibility = View.VISIBLE
+            binding.tvLastSmartIntervention.text = "判定メモ: $interventionNote"
+        } else {
+            binding.tvLastSmartIntervention.visibility = View.GONE
+        }
+
+        renderSevenDayTrend(status.dailyGoalSeconds)
+    }
+
+    private fun renderSevenDayTrend(goalSec: Long) {
+        binding.layoutSevenDayTrend.removeAllViews()
+        val summaries = UsageMonitorService.latestSevenDaySummaries.ifEmpty {
+            dailyHistoryManager.getAllSummaries()
+        }.take(7).reversed()
+
+        if (summaries.isEmpty()) return
+
+        val maxSec = maxOf(goalSec, summaries.maxOf { it.totalSeconds }).coerceAtLeast(1L)
+        val density = resources.displayMetrics.density
+
+        summaries.forEach { day ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
+            }
+
+            val labelTv = TextView(this).apply {
+                text = day.dateLabel
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                textSize = 10f
+                typeface = android.graphics.Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams((76 * density).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+
+            val barRatio = ((day.totalSeconds * 100L) / maxSec).toInt().coerceIn(2, 100)
+            val barColorRes = when {
+                day.totalSeconds >= goalSec -> R.color.accent_crimson
+                day.totalSeconds >= (goalSec * 8L) / 10L -> R.color.accent_amber
+                else -> R.color.accent_lime
+            }
+            val barColor = ContextCompat.getColor(this, barColorRes)
+
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                layoutParams = LinearLayout.LayoutParams(0, (5 * density).toInt(), 1f).apply {
+                    marginEnd = (8 * density).toInt()
+                }
+                max = 100
+                progress = barRatio
+                progressTintList = ColorStateList.valueOf(barColor)
+                progressBackgroundTintList = ContextCompat.getColorStateList(this@MainActivity, R.color.bg_surface)
+            }
+
+            val valTv = TextView(this).apply {
+                text = TimelineGraphCalculator.formatDurationClean(day.totalSeconds)
+                setTextColor(barColor)
+                textSize = 10f
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+
+            row.addView(labelTv)
+            row.addView(bar)
+            row.addView(valTv)
+            binding.layoutSevenDayTrend.addView(row)
+        }
     }
 
     private fun showTapSummaryInHero() {
@@ -809,26 +1168,17 @@ class MainActivity : AppCompatActivity() {
         val appName = targetAppName ?: "スマホ"
         val screenMin = screenSec / 60L
         val appMin = todayAppSec / 60L
+        val goalSec = dailyHistoryManager.getEffectiveDailyGoalSeconds(this)
+        val remainMin = ((goalSec - todayTotalSec).coerceAtLeast(0L)) / 60L
         val catalog = CuraMessageCatalog.load(this)
 
         val message = when {
-            screenMin >= 30L -> {
-                catalog.formatScreenIntervalMessage(
-                    appName = appName,
-                    appMinutes = appMin,
-                    screenMinutes = screenMin,
-                    remainingBudgetMinutes = (30L - screenMin).coerceAtLeast(0L),
-                    todayAppSeconds = todayAppSec,
-                    continuousScreenSeconds = screenSec,
-                    todayTotalPhoneSeconds = todayTotalSec
-                )
-            }
             screenMin >= 15L -> {
                 catalog.formatScreenIntervalMessage(
                     appName = appName,
                     appMinutes = appMin,
                     screenMinutes = screenMin,
-                    remainingBudgetMinutes = (30L - screenMin).coerceAtLeast(0L),
+                    remainingBudgetMinutes = remainMin,
                     todayAppSeconds = todayAppSec,
                     continuousScreenSeconds = screenSec,
                     todayTotalPhoneSeconds = todayTotalSec
@@ -839,7 +1189,7 @@ class MainActivity : AppCompatActivity() {
                     appName = appName,
                     appMinutes = appMin,
                     screenMinutes = screenMin,
-                    remainingBudgetMinutes = (30L - screenMin).coerceAtLeast(0L),
+                    remainingBudgetMinutes = remainMin,
                     todayAppSeconds = todayAppSec,
                     continuousScreenSeconds = screenSec,
                     todayTotalPhoneSeconds = todayTotalSec
@@ -877,7 +1227,6 @@ class MainActivity : AppCompatActivity() {
             binding.timelineGraphView.getInspectedSecond()
         )
 
-        // アプリ別カラー凡例と当日累計（上位6件を2列表示、表記は簡素化した時間表記）
         val summaries = binding.timelineGraphView.getAppSummaries().take(6)
         val palette = jp.cura.savetime.ui.TimelineGraphView.APP_COLOR_PALETTE
         summaries.chunked(2).forEach { pair ->
@@ -899,7 +1248,6 @@ class MainActivity : AppCompatActivity() {
             binding.layoutTimelineLegend.addView(legendRow)
         }
 
-        // Partition logs into >= 5s (main) and < 5s (micro switches)
         val (mainLogs, microLogs) = TimelineGraphCalculator.partitionTimelineLogs(timeline, minDurationSeconds = 5L)
 
         if (microLogs.isNotEmpty()) {
@@ -993,22 +1341,27 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun renderExclusionsList() {
-        binding.layoutExclusionsList.removeAllViews()
-        val customExclusions = excludedAppsStore.getCustomExcludedPackages()
-
-        if (customExclusions.isEmpty()) {
+    private fun renderPackageRemovalList(
+        container: LinearLayout,
+        packages: Collection<String>,
+        emptyText: String,
+        labelFormatter: (String) -> String,
+        textColorRes: Int,
+        onRemove: (String, String) -> Unit
+    ) {
+        container.removeAllViews()
+        if (packages.isEmpty()) {
             val emptyTv = TextView(this).apply {
-                text = "除外指定されたアプリはありません（「+ アプリ追加」または各アプリ行のタップから追加できます）"
+                text = emptyText
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
                 textSize = 11.5f
                 setPadding(0, 4, 0, 4)
             }
-            binding.layoutExclusionsList.addView(emptyTv)
+            container.addView(emptyTv)
             return
         }
 
-        customExclusions.forEach { pkg ->
+        packages.forEach { pkg ->
             val appName = AppNameResolver.resolveAppName(this, pkg)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1017,8 +1370,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             val nameTv = TextView(this).apply {
-                text = appName
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                text = labelFormatter(appName)
+                setTextColor(ContextCompat.getColor(this@MainActivity, textColorRes))
                 textSize = 12f
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
@@ -1030,67 +1383,41 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_crimson))
                 layoutParams = LinearLayout.LayoutParams(120, 76)
                 setPadding(0, 0, 0, 0)
-                setOnClickListener {
-                    excludedAppsStore.removeExclusion(pkg)
-                    UsageMonitorService.refreshIgnoredPackages(this@MainActivity)
-                    Toast.makeText(this@MainActivity, "$appName の除外を解除しました", Toast.LENGTH_SHORT).show()
-                    updateUiState()
-                }
+                setOnClickListener { onRemove(pkg, appName) }
             }
 
             row.addView(nameTv)
             row.addView(removeBtn)
-            binding.layoutExclusionsList.addView(row)
+            container.addView(row)
+        }
+    }
+
+    private fun renderExclusionsList() {
+        renderPackageRemovalList(
+            container = binding.layoutExclusionsList,
+            packages = excludedAppsStore.getCustomExcludedPackages(),
+            emptyText = "除外指定されたアプリはありません（「+ アプリ追加」または各アプリ行のタップから追加できます）",
+            labelFormatter = { it },
+            textColorRes = R.color.text_primary
+        ) { pkg, appName ->
+            excludedAppsStore.removeExclusion(pkg)
+            UsageMonitorService.refreshIgnoredPackages(this)
+            Toast.makeText(this, "$appName の除外を解除しました", Toast.LENGTH_SHORT).show()
+            updateUiState()
         }
     }
 
     private fun renderGhostAppsList() {
-        binding.layoutGhostAppsList.removeAllViews()
-        val ghostPkgs = ghostAppsStore.getGhostPackages()
-
-        if (ghostPkgs.isEmpty()) {
-            val emptyTv = TextView(this).apply {
-                text = "個別指定されたアプリはありません（「+ アプリ追加」または各アプリ行のタップからゲーム等を追加できます）"
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-                textSize = 11.5f
-                setPadding(0, 4, 0, 4)
-            }
-            binding.layoutGhostAppsList.addView(emptyTv)
-            return
-        }
-
-        ghostPkgs.forEach { pkg ->
-            val appName = AppNameResolver.resolveAppName(this, pkg)
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, 6, 0, 6)
-            }
-
-            val nameTv = TextView(this).apply {
-                text = "$appName [半透明・タッチ透過]"
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_cyan))
-                textSize = 12f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val removeBtn = Button(this).apply {
-                text = "解除"
-                textSize = 10f
-                backgroundTintList = ContextCompat.getColorStateList(this@MainActivity, R.color.bg_surface)
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_crimson))
-                layoutParams = LinearLayout.LayoutParams(120, 76)
-                setPadding(0, 0, 0, 0)
-                setOnClickListener {
-                    ghostAppsStore.removeGhostPackage(pkg)
-                    Toast.makeText(this@MainActivity, "$appName の透過モードを解除しました", Toast.LENGTH_SHORT).show()
-                    updateUiState()
-                }
-            }
-
-            row.addView(nameTv)
-            row.addView(removeBtn)
-            binding.layoutGhostAppsList.addView(row)
+        renderPackageRemovalList(
+            container = binding.layoutGhostAppsList,
+            packages = ghostAppsStore.getGhostPackages(),
+            emptyText = "個別指定されたアプリはありません（「+ アプリ追加」または各アプリ行のタップからゲーム等を追加できます）",
+            labelFormatter = { "$it [半透明・タッチ透過]" },
+            textColorRes = R.color.accent_cyan
+        ) { pkg, appName ->
+            ghostAppsStore.removeGhostPackage(pkg)
+            Toast.makeText(this, "$appName の透過モードを解除しました", Toast.LENGTH_SHORT).show()
+            updateUiState()
         }
     }
 
@@ -1142,7 +1469,11 @@ class MainActivity : AppCompatActivity() {
 
             val descTv = TextView(this).apply {
                 val blockMin = config.blockDurationSeconds / 60
-                val desc = if (config.blockDurationSeconds % 60 == 0 && blockMin > 0) {
+                val contLabel = if (config.limitMinutes > 0L) "${config.limitMinutes}分" else "なし"
+                val dailyLabel = if (config.dailyLimitMinutes > 0L) "${config.dailyLimitMinutes}分" else "なし"
+                val desc = if (config.dailyLimitMinutes > 0L) {
+                    getString(R.string.app_limit_item_desc_with_daily, contLabel, dailyLabel, maxOf(1, blockMin))
+                } else if (config.blockDurationSeconds % 60 == 0 && blockMin > 0) {
                     getString(R.string.app_limit_item_desc, config.limitMinutes, blockMin)
                 } else {
                     getString(R.string.app_limit_item_desc_sec, config.limitMinutes, config.blockDurationSeconds)
@@ -1210,87 +1541,83 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddAppLimitPickerDialog() {
-        Toast.makeText(this, getString(R.string.app_limit_loading_apps), Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val allApps = withContext(Dispatchers.IO) {
-                AppNameResolver.getLaunchableApps(this@MainActivity)
-            }
-            if (allApps.isEmpty()) {
-                Toast.makeText(this@MainActivity, getString(R.string.app_limit_no_apps_found), Toast.LENGTH_SHORT).show()
-                return@launch
+        showLaunchableAppPicker(
+            title = getString(R.string.app_limit_select_app_title),
+            emptyMessage = getString(R.string.app_limit_no_apps_found)
+        ) { pkg, name ->
+            val existing = appLimitManager.getLimit(pkg)
+            showAppLimitConfigDialog(pkg, name, existing)
+        }
+    }
+
+    private fun createDarkSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                v.textSize = 12.5f
+                return v
             }
 
-            val names = allApps.map { it.second }.toTypedArray()
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle(getString(R.string.app_limit_select_app_title))
-                .setItems(names) { _, which ->
-                    val selected = allApps[which]
-                    val existing = appLimitManager.getLimit(selected.first)
-                    showAppLimitConfigDialog(selected.first, selected.second, existing)
-                }
-                .setNegativeButton(getString(R.string.app_limit_cancel), null)
-                .show()
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getDropDownView(position, convertView, parent) as TextView
+                v.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                v.setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg_surface))
+                v.setPadding(24, 20, 24, 20)
+                v.textSize = 12.5f
+                return v
+            }
+        }.apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
     }
 
     private fun showAppLimitConfigDialog(
         pkg: String,
         appName: String,
-        existingConfig: jp.cura.savetime.model.AppLimitConfig?
+        existingConfig: AppLimitConfig?
     ) {
         val dialogView = layoutInflater.inflate(R.layout.dialog_app_limit_config, null)
         val tvAppName = dialogView.findViewById<TextView>(R.id.tvDialogAppName)
         val spinnerLimit = dialogView.findViewById<Spinner>(R.id.spinnerLimitMinutes)
+        val spinnerDailyLimit = dialogView.findViewById<Spinner>(R.id.spinnerDailyLimitMinutes)
         val spinnerBlock = dialogView.findViewById<Spinner>(R.id.spinnerBlockDuration)
         val tvSummary = dialogView.findViewById<TextView>(R.id.tvConfigSummary)
 
         tvAppName.text = appName
 
-        val limitMinutesOptions = listOf(1L, 2L, 3L, 5L, 10L, 15L, 20L, 30L, 45L, 60L)
-        val limitLabels = limitMinutesOptions.map { "${it}分" }
+        val limitMinutesOptions = listOf(0L, 1L, 2L, 3L, 5L, 10L, 15L, 20L, 30L, 45L, 60L)
+        val limitLabels = limitMinutesOptions.map { if (it == 0L) "連続制限なし" else "${it}分" }
+
+        val dailyMinutesOptions = listOf(0L, 15L, 30L, 45L, 60L, 90L, 120L, 180L)
+        val dailyLabels = dailyMinutesOptions.map { if (it == 0L) "1日累計制限なし" else "1日${it}分まで" }
 
         val blockOptions = listOf(60, 120, 180, 300, 600, 900)
         val blockLabels = blockOptions.map { "${it / 60}分間" }
 
-        fun createDarkAdapter(items: List<String>): ArrayAdapter<String> {
-            return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    val v = super.getView(position, convertView, parent) as TextView
-                    v.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                    v.textSize = 13f
-                    return v
-                }
-
-                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    val v = super.getDropDownView(position, convertView, parent) as TextView
-                    v.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                    v.setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg_surface))
-                    v.setPadding(24, 20, 24, 20)
-                    v.textSize = 13f
-                    return v
-                }
-            }.apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
-        }
-
-        spinnerLimit.adapter = createDarkAdapter(limitLabels)
-        spinnerBlock.adapter = createDarkAdapter(blockLabels)
+        spinnerLimit.adapter = createDarkSpinnerAdapter(limitLabels)
+        spinnerDailyLimit.adapter = createDarkSpinnerAdapter(dailyLabels)
+        spinnerBlock.adapter = createDarkSpinnerAdapter(blockLabels)
 
         val defaultLimit = existingConfig?.limitMinutes ?: 3L
-        val limitIndex = limitMinutesOptions.indexOf(defaultLimit).coerceAtLeast(0)
-        spinnerLimit.setSelection(if (limitIndex >= 0) limitIndex else 2)
+        val limitIndex = limitMinutesOptions.indexOf(defaultLimit).takeIf { it >= 0 } ?: 3
+        spinnerLimit.setSelection(limitIndex)
+
+        val defaultDaily = existingConfig?.dailyLimitMinutes ?: 0L
+        val dailyIndex = dailyMinutesOptions.indexOf(defaultDaily).takeIf { it >= 0 } ?: 0
+        spinnerDailyLimit.setSelection(dailyIndex)
 
         val defaultBlock = existingConfig?.blockDurationSeconds ?: 180
-        val blockIndex = blockOptions.indexOf(defaultBlock).coerceAtLeast(0)
-        spinnerBlock.setSelection(if (blockIndex >= 0) blockIndex else 2)
+        val blockIndex = blockOptions.indexOf(defaultBlock).takeIf { it >= 0 } ?: 2
+        spinnerBlock.setSelection(blockIndex)
 
         fun updateSummary() {
-            val limitPos = spinnerLimit.selectedItemPosition.coerceIn(limitMinutesOptions.indices)
-            val blockPos = spinnerBlock.selectedItemPosition.coerceIn(blockOptions.indices)
-            val selLimit = limitMinutesOptions[limitPos]
-            val selBlock = blockOptions[blockPos]
-            tvSummary.text = getString(R.string.app_limit_summary_format, appName, selLimit, selBlock / 60)
+            val selLimit = limitMinutesOptions[spinnerLimit.selectedItemPosition.coerceIn(limitMinutesOptions.indices)]
+            val selDaily = dailyMinutesOptions[spinnerDailyLimit.selectedItemPosition.coerceIn(dailyMinutesOptions.indices)]
+            val selBlock = blockOptions[spinnerBlock.selectedItemPosition.coerceIn(blockOptions.indices)]
+            val contText = if (selLimit > 0L) "${selLimit}分" else "なし"
+            val dailyText = if (selDaily > 0L) "${selDaily}分" else "なし"
+            tvSummary.text = getString(R.string.app_limit_summary_format, appName, contText, dailyText, selBlock / 60)
         }
 
         val itemListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -1300,6 +1627,7 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
         }
         spinnerLimit.onItemSelectedListener = itemListener
+        spinnerDailyLimit.onItemSelectedListener = itemListener
         spinnerBlock.onItemSelectedListener = itemListener
         updateSummary()
 
@@ -1307,22 +1635,22 @@ class MainActivity : AppCompatActivity() {
             .setTitle(R.string.app_limit_dialog_title)
             .setView(dialogView)
             .setPositiveButton(R.string.app_limit_save) { _, _ ->
-                val limitPos = spinnerLimit.selectedItemPosition.coerceIn(limitMinutesOptions.indices)
-                val blockPos = spinnerBlock.selectedItemPosition.coerceIn(blockOptions.indices)
-                val chosenLimit = limitMinutesOptions[limitPos]
-                val chosenBlock = blockOptions[blockPos]
-                val newConfig = jp.cura.savetime.model.AppLimitConfig(
+                val chosenLimit = limitMinutesOptions[spinnerLimit.selectedItemPosition.coerceIn(limitMinutesOptions.indices)]
+                val chosenDaily = dailyMinutesOptions[spinnerDailyLimit.selectedItemPosition.coerceIn(dailyMinutesOptions.indices)]
+                val chosenBlock = blockOptions[spinnerBlock.selectedItemPosition.coerceIn(blockOptions.indices)]
+                val newConfig = AppLimitConfig(
                     packageName = pkg,
                     appName = appName,
                     limitMinutes = chosenLimit,
                     blockDurationSeconds = chosenBlock,
-                    isEnabled = existingConfig?.isEnabled ?: true
+                    isEnabled = existingConfig?.isEnabled ?: true,
+                    dailyLimitMinutes = chosenDaily
                 )
                 appLimitManager.setLimit(newConfig)
                 UsageMonitorService.shouldReloadAppLimitSettings = true
                 Toast.makeText(
                     this,
-                    getString(R.string.app_limit_toast_saved, appName, chosenLimit, chosenBlock / 60),
+                    getString(R.string.app_limit_toast_saved, appName),
                     Toast.LENGTH_SHORT
                 ).show()
                 updateUiState()
@@ -1337,7 +1665,7 @@ class MainActivity : AppCompatActivity() {
         val activeSessions = UsageMonitorService.tracker.getActiveSessions()
         val records = UsageMonitorService.tracker.getRecords()
 
-        val mergedMap = linkedMapOf<String, Pair<String, Long>>() // pkg -> (appName, totalSec)
+        val mergedMap = linkedMapOf<String, Pair<String, Long>>()
 
         for (summary in summaries) {
             mergedMap[summary.packageName] = summary.appName to summary.totalSeconds.toLong()

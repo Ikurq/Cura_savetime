@@ -7,7 +7,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * アプリごとの利用上限時間とブロック発動の判定・永続化を管理するマネージャー
+ * アプリごとの利用上限時間とブロック発動の判定・永続化を管理するマネージャー（スレッドセーフ）
  */
 class AppLimitManager(
     private val prefs: SharedPreferences? = null,
@@ -29,22 +29,24 @@ class AppLimitManager(
         }
     }
 
+    private val lock = Any()
     private val limitsMap = mutableMapOf<String, AppLimitConfig>()
     private val lastTriggerMsMap = mutableMapOf<String, Long>()
     private val lastEmergencyUnlockMsMap = mutableMapOf<String, Long>()
+    private val customUnlockGraceUntilMsMap = mutableMapOf<String, Long>()
     private val blockedUntilMsMap = mutableMapOf<String, Long>()
 
-    fun loadFromPrefs() {
+    fun loadFromPrefs() = synchronized(lock) {
         if (prefs == null) return
-        val rawJson = prefs.getString(KEY_APP_LIMITS_JSON, null) ?: return
-        try {
-            val list = json.decodeFromString<List<AppLimitConfig>>(rawJson)
-            limitsMap.clear()
-            list.forEach { config ->
-                limitsMap[config.packageName] = config
-            }
-        } catch (_: Exception) {
-            // パース失敗時は現状を維持
+        val rawJson = prefs.getString(KEY_APP_LIMITS_JSON, null)
+        if (rawJson != null) {
+            try {
+                val list = json.decodeFromString<List<AppLimitConfig>>(rawJson)
+                limitsMap.clear()
+                list.forEach { config ->
+                    limitsMap[config.packageName] = config
+                }
+            } catch (_: Exception) {}
         }
 
         val rawBlockedJson = prefs.getString(KEY_BLOCKED_UNTIL_JSON, null)
@@ -57,18 +59,16 @@ class AppLimitManager(
         }
     }
 
-    private fun saveToPrefs() {
+    private fun saveToPrefsLocked() {
         if (prefs == null) return
         val list = limitsMap.values.toList()
         try {
             val serialized = json.encodeToString(list)
             prefs.edit().putString(KEY_APP_LIMITS_JSON, serialized).apply()
-        } catch (_: Exception) {
-            // シリアライズ失敗時は無視
-        }
+        } catch (_: Exception) {}
     }
 
-    private fun saveBlockedUntilToPrefs() {
+    private fun saveBlockedUntilToPrefsLocked() {
         if (prefs == null) return
         try {
             val serialized = json.encodeToString(blockedUntilMsMap)
@@ -76,116 +76,124 @@ class AppLimitManager(
         } catch (_: Exception) {}
     }
 
-    fun hasAnyActiveBlock(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun hasAnyActiveBlock(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         return blockedUntilMsMap.values.any { nowMs < it }
     }
 
-    fun isAppBlocked(packageName: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun isAppBlocked(packageName: String, nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val until = blockedUntilMsMap[packageName] ?: return false
         return nowMs < until
     }
 
-    fun getBlockRemainingSeconds(packageName: String, nowMs: Long = System.currentTimeMillis()): Int {
+    fun getBlockRemainingSeconds(packageName: String, nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
         val until = blockedUntilMsMap[packageName] ?: return 0
         val remainingMs = until - nowMs
         return if (remainingMs > 0) ((remainingMs + 999L) / 1000L).toInt() else 0
     }
 
-    fun startAppBlock(packageName: String, durationSeconds: Int, nowMs: Long = System.currentTimeMillis()) {
+    fun startAppBlock(packageName: String, durationSeconds: Int, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
         val untilMs = nowMs + durationSeconds * 1000L
         blockedUntilMsMap[packageName] = untilMs
         lastTriggerMsMap[packageName] = nowMs
-        saveBlockedUntilToPrefs()
+        saveBlockedUntilToPrefsLocked()
     }
 
-    fun clearAppBlock(packageName: String) {
+    fun clearAppBlock(packageName: String) = synchronized(lock) {
         blockedUntilMsMap.remove(packageName)
-        saveBlockedUntilToPrefs()
+        saveBlockedUntilToPrefsLocked()
     }
 
-    fun getLimit(packageName: String): AppLimitConfig? {
+    fun getLimit(packageName: String): AppLimitConfig? = synchronized(lock) {
         return limitsMap[packageName]
     }
 
-    fun getAllLimits(): List<AppLimitConfig> {
+    fun getAllLimits(): List<AppLimitConfig> = synchronized(lock) {
         return limitsMap.values.sortedBy { it.appName }
     }
 
-    fun setLimit(config: AppLimitConfig) {
+    fun setLimit(config: AppLimitConfig) = synchronized(lock) {
         limitsMap[config.packageName] = config
-        saveToPrefs()
+        saveToPrefsLocked()
     }
 
-    fun removeLimit(packageName: String) {
+    fun removeLimit(packageName: String) = synchronized(lock) {
         limitsMap.remove(packageName)
         lastTriggerMsMap.remove(packageName)
         lastEmergencyUnlockMsMap.remove(packageName)
-        clearAppBlock(packageName)
-        saveToPrefs()
+        customUnlockGraceUntilMsMap.remove(packageName)
+        blockedUntilMsMap.remove(packageName)
+        saveBlockedUntilToPrefsLocked()
+        saveToPrefsLocked()
     }
 
-    fun toggleLimit(packageName: String, isEnabled: Boolean) {
+    fun toggleLimit(packageName: String, isEnabled: Boolean) = synchronized(lock) {
         val current = limitsMap[packageName] ?: return
         limitsMap[packageName] = current.copy(isEnabled = isEnabled)
-        saveToPrefs()
+        saveToPrefsLocked()
     }
 
     /**
      * アプリ制限ブロックを発動すべきかを判定する
-     *
-     * @param packageName 判定対象アプリのパッケージ名
-     * @param continuousDurationMs 該当アプリの現在の連続使用時間（ミリ秒）
-     * @param nowMs 現在時刻（ミリ秒）
-     * @param isInCall 通話中フラグ
-     * @param isAlarmActive アラーム鳴動中フラグ
-     * @return トリガー条件を満たした場合は AppLimitConfig、それ以外は null
      */
     fun shouldTriggerAppLimitLock(
         packageName: String,
         continuousDurationMs: Long,
         nowMs: Long = System.currentTimeMillis(),
         isInCall: Boolean = false,
-        isAlarmActive: Boolean = false
-    ): AppLimitConfig? {
+        isAlarmActive: Boolean = false,
+        todayAppDurationMs: Long = 0L
+    ): AppLimitConfig? = synchronized(lock) {
         val config = limitsMap[packageName] ?: return null
         if (!config.isEnabled) return null
         if (isInCall || isAlarmActive) return null
-        if (isAppBlocked(packageName, nowMs)) return null
+        val blockedUntil = blockedUntilMsMap[packageName] ?: 0L
+        if (nowMs < blockedUntil) return null
 
-        val limitMs = config.limitMinutes * 60_000L
-        if (continuousDurationMs < limitMs) return null
+        val continuousReached = config.limitMinutes > 0L &&
+            continuousDurationMs >= config.limitMinutes * 60_000L
+        val dailyReached = config.dailyLimitMinutes > 0L &&
+            todayAppDurationMs >= config.dailyLimitMinutes * 60_000L
+        if (!continuousReached && !dailyReached) return null
 
         val cooldownMs = cooldownMinutes * 60_000L
         val lastTrigger = lastTriggerMsMap[packageName] ?: 0L
         if (nowMs - lastTrigger < cooldownMs) return null
 
-        val lastUnlock = lastEmergencyUnlockMsMap[packageName] ?: 0L
-        if (nowMs - lastUnlock < cooldownMs) return null
+        val customGraceUntil = customUnlockGraceUntilMsMap[packageName] ?: 0L
+        if (customGraceUntil > 0L) {
+            if (nowMs < customGraceUntil) return null
+        } else {
+            val lastUnlock = lastEmergencyUnlockMsMap[packageName] ?: 0L
+            if (nowMs - lastUnlock < cooldownMs) return null
+        }
 
         return config
     }
 
-    /**
-     * ロック発動の記録（クールダウン開始）
-     */
-    fun recordAppLockTriggered(packageName: String, nowMs: Long = System.currentTimeMillis()) {
+    fun recordAppLockTriggered(packageName: String, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
         lastTriggerMsMap[packageName] = nowMs
     }
 
-    /**
-     * 緊急解除の記録（クールダウン開始）
-     */
-    fun recordAppEmergencyUnlock(packageName: String, nowMs: Long = System.currentTimeMillis()) {
+    fun recordAppEmergencyUnlock(
+        packageName: String,
+        nowMs: Long = System.currentTimeMillis(),
+        graceMinutesOverride: Int? = null
+    ) = synchronized(lock) {
         lastEmergencyUnlockMsMap[packageName] = nowMs
-        clearAppBlock(packageName)
+        if (graceMinutesOverride != null && graceMinutesOverride > 0) {
+            customUnlockGraceUntilMsMap[packageName] = nowMs + graceMinutesOverride * 60_000L
+        } else {
+            customUnlockGraceUntilMsMap.remove(packageName)
+        }
+        blockedUntilMsMap.remove(packageName)
+        saveBlockedUntilToPrefsLocked()
     }
 
-    /**
-     * クールダウンと発動履歴のリセット
-     */
-    fun resetAppSessionCooldown(packageName: String) {
+    fun resetAppSessionCooldown(packageName: String) = synchronized(lock) {
         lastTriggerMsMap.remove(packageName)
         lastEmergencyUnlockMsMap.remove(packageName)
-        clearAppBlock(packageName)
+        customUnlockGraceUntilMsMap.remove(packageName)
+        blockedUntilMsMap.remove(packageName)
+        saveBlockedUntilToPrefsLocked()
     }
 }

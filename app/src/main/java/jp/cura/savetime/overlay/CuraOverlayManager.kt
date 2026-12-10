@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.transition.AutoTransition
 import android.transition.TransitionManager
 import android.view.Gravity
@@ -17,28 +18,54 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import jp.cura.savetime.R
 import jp.cura.savetime.limiter.FlexibleUsageLimitManager
 import jp.cura.savetime.manager.DailyGoalManager
 import jp.cura.savetime.manager.ScreenLockManager
+import jp.cura.savetime.manager.UnlockGatekeeperManager
+import jp.cura.savetime.model.UnlockEvaluationResult
 import jp.cura.savetime.tracker.TimelineGraphCalculator
 import jp.cura.savetime.util.CuraMessageCatalog
 import java.util.Locale
 import kotlin.math.abs
 
 /**
+ * 解除申請UIの現在状態スナップショット
+ */
+data class UnlockGatekeeperUiState(
+    val isStrictMode: Boolean = false,
+    val remainingUnlocks: Int = UnlockGatekeeperManager.DEFAULT_MAX_DAILY_UNLOCKS,
+    val isAiConfigured: Boolean = false,
+    val rejectionCooldownSec: Int = 0
+)
+
+/**
+ * ブロック画面からの解除申請ペイロード
+ */
+data class UnlockSubmission(
+    val isAppBlock: Boolean,
+    val targetPackage: String?,
+    val targetAppName: String,
+    val blockReason: String,
+    val reasonText: String,
+    val phraseText: String,
+    val waitedSeconds: Int
+)
+
+/**
  * 画面端からCuraが覗き込む常駐オーバーレイマネージャー
  * - 2段階開閉（アコーディオン）形式の吹き出しUI
- *   - デフォルト（閉）: ヘッダー、アプリ名＋画面連続時間＋[▼詳細]、短い通常セリフ、30秒ブロックボタン
- *   - 詳細展開（開）: 1日のアプリ累計、1日のスマホ累計、連続上限警告 ＋ 3つの時間を読み上げる詳細セリフ
  * - ゲーム・指定アプリでの「半透明＋当たり判定なし（FLAG_NOT_TOUCHABLE）」モード切り替え
- * - 吹き出し内の行動ボタン押下による「30秒フルスクリーン画面ブロック」機能
+ * - フルスクリーン画面ブロック / アプリ個別ブロック（AI理由審査・高摩擦ゲートキーパー搭載）
  */
 class CuraOverlayManager(private val context: Context) {
 
@@ -67,59 +94,34 @@ class CuraOverlayManager(private val context: Context) {
     private var ivCuraPeeking: ImageView? = null
 
     // フルスクリーンブロック用オーバーレイ
+    @Volatile
     private var blockerView: View? = null
     private var blockerRemainingSec: Int = 0
     private var blockerEndTimeMs: Long = 0L
     private var tvBlockerCountdown: TextView? = null
     private var tvBlockerBreathe: TextView? = null
-    private var btnBlockerEmergency: Button? = null
-    private var emergencyPressStartTime: Long = 0L
-    private var isEmergencyPressing: Boolean = false
+    private var activeScreenBlockReason: String = "画面休憩ロック"
 
-    var onEmergencyUnlockListener: (() -> Unit)? = null
-    var onBlockDismissedListener: (() -> Unit)? = null
-    var onAppEmergencyUnlockListener: ((String) -> Unit)? = null
+    // アプリ個別ブロック用オーバーレイ
+    @Volatile
     private var appBlockerView: View? = null
+    @Volatile
     var currentBlockedPackage: String? = null
         private set
+    private var currentBlockedAppName: String = ""
+    private var currentAppBlockReason: String = "アプリ利用制限"
     private var tvAppBlockerCountdown: TextView? = null
-    private var btnAppBlockerEmergency: Button? = null
+    private var tvAppBlockerMessage: TextView? = null
 
-    private val emergencyProgressRunnable = object : Runnable {
-        override fun run() {
-            if (!isEmergencyPressing) return
-            val elapsed = System.currentTimeMillis() - emergencyPressStartTime
-            val progressPercent = ((elapsed.toFloat() / 5000f) * 100f).coerceIn(0f, 100f).toInt()
-            if (elapsed >= 5000L) {
-                isEmergencyPressing = false
-                ScreenLockManager.fromContext(context).recordEmergencyUnlock(System.currentTimeMillis(), context)
-                onEmergencyUnlockListener?.invoke()
-                stopScreenBlock()
-            } else {
-                btnBlockerEmergency?.text = String.format(Locale.getDefault(), "長押し中… (%d%%)", progressPercent)
-                mainHandler.postDelayed(this, 100L)
-            }
-        }
-    }
+    // 解除ゲートキーパー待機タイマー（画面ロック・アプリブロック独立管理）
+    private var screenUnlockWaitRunnable: Runnable? = null
+    private var appUnlockWaitRunnable: Runnable? = null
 
-    private val appBlockerEmergencyRunnable = object : Runnable {
-        override fun run() {
-            if (!isEmergencyPressing) return
-            val elapsed = System.currentTimeMillis() - emergencyPressStartTime
-            val progressPercent = ((elapsed.toFloat() / 5000f) * 100f).coerceIn(0f, 100f).toInt()
-            if (elapsed >= 5000L) {
-                isEmergencyPressing = false
-                val pkg = currentBlockedPackage
-                hideAppExclusiveBlock()
-                if (pkg != null) {
-                    onAppEmergencyUnlockListener?.invoke(pkg)
-                }
-            } else {
-                btnAppBlockerEmergency?.text = String.format(Locale.getDefault(), "長押し中… (%d%%)", progressPercent)
-                mainHandler.postDelayed(this, 100L)
-            }
-        }
-    }
+    var onEmergencyUnlockListener: ((Int) -> Unit)? = null
+    var onBlockDismissedListener: (() -> Unit)? = null
+    var onAppEmergencyUnlockListener: ((String, Int) -> Unit)? = null
+    var unlockGatekeeperStateProvider: (() -> UnlockGatekeeperUiState)? = null
+    var onUnlockSubmissionListener: ((UnlockSubmission, (UnlockEvaluationResult) -> Unit) -> Unit)? = null
 
     private val blockerTickRunnable = object : Runnable {
         override fun run() {
@@ -164,6 +166,7 @@ class CuraOverlayManager(private val context: Context) {
     private var lastTodayAppSeconds: Long = 0L
     private var lastContinuousScreenSeconds: Long = 0L
     private var lastTodayTotalPhoneSeconds: Long = 0L
+    private var lastTodayGoalSeconds: Long = 0L
 
     fun canDrawOverlay(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -201,7 +204,6 @@ class CuraOverlayManager(private val context: Context) {
         layoutSideHandle = view.findViewById(R.id.layoutSideHandle)
         ivCuraPeeking = view.findViewById(R.id.ivCuraPeeking)
 
-        // 吹き出し本体または [▼詳細] サマリ行・セリフ枠のタップで詳細アコーディオンを開閉
         val detailsToggleListener = View.OnClickListener {
             if (!currentGhostMode) {
                 toggleBalloonDetails()
@@ -230,7 +232,7 @@ class CuraOverlayManager(private val context: Context) {
                 WindowManager.LayoutParams.TYPE_PHONE
             },
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
@@ -247,14 +249,9 @@ class CuraOverlayManager(private val context: Context) {
         }
     }
 
-    /**
-     * 吹き出し内の詳細データ枠（VISIBLE / GONE）をアニメーション付きでトグルし、
-     * 開閉状態に応じてセリフ枠を「3つの時間を読み上げる詳細セリフ」と「数字を含まない短い通常セリフ」に切り替える
-     */
     private fun toggleBalloonDetails() {
         setDetailsExpanded(expanded = !isDetailsExpanded, animate = true)
         updateDialogueForDetailsState()
-        // 詳細を開いた時はじっくり読めるよう自動非表示タイマーを延長
         showBalloon(autoHideSec = if (isDetailsExpanded) 12 else 8)
     }
 
@@ -272,17 +269,13 @@ class CuraOverlayManager(private val context: Context) {
         tvBalloonDetailToggle?.text = if (expanded) "[▲詳細]" else "[▼詳細]"
     }
 
-    /**
-     * 詳細が開いている時は「3つの時間（appDay, phoneDay, screenCont）を読み上げる詳細メッセージ」、
-     * 閉じている時（通常時）は「数字を含まない短いメッセージ」にセリフ枠を設定する
-     */
     private fun updateDialogueForDetailsState() {
         tvBalloonDialogue?.text = messageCatalog.formatBalloonTapMessage(
             isDetailsExpanded = isDetailsExpanded,
             appName = lastAppName,
             appMinutes = lastTodayAppSeconds / 60L,
             screenMinutes = lastScreenMinutes,
-            remainingBudgetMinutes = 0L,
+            remainingBudgetMinutes = ((lastTodayGoalSeconds - lastTodayTotalPhoneSeconds).coerceAtLeast(0L)) / 60L,
             todayAppSeconds = lastTodayAppSeconds,
             continuousScreenSeconds = lastContinuousScreenSeconds,
             todayTotalPhoneSeconds = lastTodayTotalPhoneSeconds
@@ -292,9 +285,8 @@ class CuraOverlayManager(private val context: Context) {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTouchHandling(rootView: View, layoutParams: WindowManager.LayoutParams) {
         val density = context.resources.displayMetrics.density
-        // タップ時の誤移動を防ぐための遊び（デッドゾーン）と長押し猶予
-        val holdDragThresholdPx = 26f * density   // 250ms以上押下時は 26dp 以上の移動でドラッグ開始
-        val quickDragThresholdPx = 44f * density  // 短時間でも 44dp 以上大きくスライドした場合はドラッグ開始
+        val holdDragThresholdPx = 26f * density
+        val quickDragThresholdPx = 44f * density
         val dragGraceTimeMs = 250L
 
         var downTimeMs = 0L
@@ -323,7 +315,6 @@ class CuraOverlayManager(private val context: Context) {
                         val passedLargeSlide = abs(totalDeltaY) >= quickDragThresholdPx
                         if (passedGraceHold || passedLargeSlide) {
                             isDragging = true
-                            // ドラッグ開始時点の座標を基準にすることで、閾値突破時のカクつきジャンプを防止
                             dragOriginTouchY = event.rawY
                             dragOriginWindowY = layoutParams.y
                         }
@@ -362,9 +353,6 @@ class CuraOverlayManager(private val context: Context) {
         }
     }
 
-    /**
-     * 30秒間フルスクリーンで画面全体を覆い、あらゆるタッチ・戻る操作をブロックする
-     */
     fun startThirtySecondBlock(durationSeconds: Int = 30) {
         val action = jp.cura.savetime.util.RelaxActionCatalog.getRandomAction(context)
         startScreenBlock(
@@ -374,9 +362,6 @@ class CuraOverlayManager(private val context: Context) {
         )
     }
 
-    /**
-     * 朝4時以降のその日最初のロック解除時に発動する、朝イチ1分間強制起床ロック
-     */
     fun startMorningWakeupBlock(durationSeconds: Int = 60) {
         startScreenBlock(
             durationSeconds = durationSeconds,
@@ -385,9 +370,6 @@ class CuraOverlayManager(private val context: Context) {
         )
     }
 
-    /**
-     * 22:00〜04:00の時間帯に利用可能な、1時間（60分）の「今日は眠る」就寝ブロック
-     */
     fun startOneHourSleepBlock(durationSeconds: Int = 3600) {
         startScreenBlock(
             durationSeconds = durationSeconds,
@@ -396,9 +378,6 @@ class CuraOverlayManager(private val context: Context) {
         )
     }
 
-    /**
-     * 連続利用制限到達時の強制休憩ロック（デフォルト2分間）
-     */
     fun startIntervalBreakBlock(durationSeconds: Int = 120) {
         val action = jp.cura.savetime.util.RelaxActionCatalog.getRandomAction(context)
         startScreenBlock(
@@ -408,12 +387,6 @@ class CuraOverlayManager(private val context: Context) {
         )
     }
 
-    /**
-     * 深夜帯（23:00〜06:00）における自動就寝ロック（デフォルト3分間）
-     */
-    /**
-     * アプリ個別制限到達による画面ブロック（デフォルト3分間）
-     */
     fun startAppLimitBlock(
         appName: String,
         limitMinutes: Long,
@@ -439,7 +412,7 @@ class CuraOverlayManager(private val context: Context) {
     }
 
     /**
-     * 指定秒数フルスクリーンで画面全体を覆い、あらゆるタッチ・戻る操作をブロックする
+     * 理由審査または厳格ロックを備えたフルスクリーン画面ブロック
      */
     @SuppressLint("ClickableViewAccessibility")
     fun startScreenBlock(
@@ -449,6 +422,10 @@ class CuraOverlayManager(private val context: Context) {
     ) {
         if (!canDrawOverlay()) return
         hideBalloon()
+        if (appBlockerView != null) {
+            hideAppExclusiveBlock()
+        }
+        activeScreenBlockReason = "$tagText: $messageText"
 
         if (blockerView != null) {
             blockerEndTimeMs = System.currentTimeMillis() + durationSeconds * 1000L
@@ -463,21 +440,25 @@ class CuraOverlayManager(private val context: Context) {
         ScreenLockManager.saveActiveLockEndTime(context, blockerEndTimeMs)
         val density = context.resources.displayMetrics.density
 
-        val container = object : LinearLayout(context) {
+        val scrollWrapper = object : ScrollView(context) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
-                // 戻るキー等のキー操作もブロック
-                return true
+                if (event?.keyCode == KeyEvent.KEYCODE_BACK) {
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
             }
         }.apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            isFillViewport = true
             setBackgroundColor(Color.parseColor("#F5080C10"))
-            setPadding((28 * density).toInt(), (32 * density).toInt(), (28 * density).toInt(), (32 * density).toInt())
-            isClickable = true
             isFocusable = true
             isFocusableInTouchMode = true
-            // 画面上のすべてのタッチイベントを吸収して背面へ一切通さない
-            setOnTouchListener { _, _ -> true }
+        }
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding((28 * density).toInt(), (32 * density).toInt(), (28 * density).toInt(), (32 * density).toInt())
+            isClickable = true
         }
 
         val tagTv = TextView(context).apply {
@@ -510,8 +491,8 @@ class CuraOverlayManager(private val context: Context) {
             setImageResource(R.drawable.cura_peeking_chibi)
             adjustViewBounds = true
             layoutParams = LinearLayout.LayoutParams(
-                (140 * density).toInt(),
-                (140 * density).toInt()
+                (132 * density).toInt(),
+                (132 * density).toInt()
             ).apply {
                 topMargin = (8 * density).toInt()
                 bottomMargin = (12 * density).toInt()
@@ -552,44 +533,23 @@ class CuraOverlayManager(private val context: Context) {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = (16 * density).toInt()
-                bottomMargin = (24 * density).toInt()
+                topMargin = (12 * density).toInt()
+                bottomMargin = (18 * density).toInt()
             }
         }
 
-        val emergencyBtn = Button(context).apply {
-            text = "5秒長押しで緊急解除"
-            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            setBackgroundColor(Color.parseColor("#20FFFFFF"))
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setPadding((16 * density).toInt(), (8 * density).toInt(), (16 * density).toInt(), (8 * density).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (8 * density).toInt()
+        val gatekeeperSection = buildUnlockGatekeeperSection(
+            density = density,
+            isAppBlock = false,
+            targetPackage = null,
+            targetAppName = "スマホ全体",
+            blockReason = activeScreenBlockReason,
+            onApproved = { graceMinutes ->
+                ScreenLockManager.fromContext(context).recordEmergencyUnlock(System.currentTimeMillis(), context)
+                onEmergencyUnlockListener?.invoke(graceMinutes)
+                stopScreenBlock()
             }
-
-            setOnTouchListener { _, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        emergencyPressStartTime = System.currentTimeMillis()
-                        isEmergencyPressing = true
-                        mainHandler.post(emergencyProgressRunnable)
-                        true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        isEmergencyPressing = false
-                        mainHandler.removeCallbacks(emergencyProgressRunnable)
-                        text = "5秒長押しで緊急解除"
-                        true
-                    }
-                    else -> false
-                }
-            }
-        }
-        btnBlockerEmergency = emergencyBtn
+        )
 
         container.addView(tagTv)
         container.addView(countdownTv)
@@ -597,30 +557,15 @@ class CuraOverlayManager(private val context: Context) {
         container.addView(messageTv)
         container.addView(breatheTv)
         container.addView(noteTv)
-        container.addView(emergencyBtn)
+        container.addView(gatekeeperSection)
+        scrollWrapper.addView(container)
 
-        val blockerParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            },
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.CENTER
-        }
-
-        blockerView = container
+        val blockerParams = createBlockerLayoutParams()
+        blockerView = scrollWrapper
 
         try {
-            windowManager.addView(container, blockerParams)
-            container.requestFocus()
+            windowManager.addView(scrollWrapper, blockerParams)
+            scrollWrapper.requestFocus()
             mainHandler.removeCallbacks(blockerTickRunnable)
             mainHandler.postDelayed(blockerTickRunnable, 1000L)
         } catch (_: Exception) {
@@ -634,10 +579,10 @@ class CuraOverlayManager(private val context: Context) {
 
     fun stopScreenBlock() {
         mainHandler.removeCallbacks(blockerTickRunnable)
-        mainHandler.removeCallbacks(emergencyProgressRunnable)
-        isEmergencyPressing = false
+        cancelUnlockWaitTicker(isAppBlock = false)
         ScreenLockManager.clearActiveLockEndTime(context)
         blockerView?.let {
+            hideKeyboard(it)
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {}
@@ -645,7 +590,6 @@ class CuraOverlayManager(private val context: Context) {
         blockerView = null
         tvBlockerCountdown = null
         tvBlockerBreathe = null
-        btnBlockerEmergency = null
         blockerRemainingSec = 0
         onBlockDismissedListener?.invoke()
     }
@@ -653,42 +597,58 @@ class CuraOverlayManager(private val context: Context) {
     val isAppExclusiveBlockShowing: Boolean
         get() = appBlockerView != null
 
+    /**
+     * アプリ個別ブロック画面（ホームに戻る＋AI理由審査）
+     */
     @SuppressLint("ClickableViewAccessibility")
     fun showAppExclusiveBlock(
         packageName: String,
         appName: String,
         remainingSeconds: Int,
+        blockReasonText: String? = null,
         onHomeClicked: () -> Unit
     ) {
         if (!canDrawOverlay()) return
         hideBalloon()
 
+        if (appBlockerView != null && currentBlockedPackage != packageName) {
+            hideAppExclusiveBlock()
+        }
+
         currentBlockedPackage = packageName
+        currentBlockedAppName = appName
+        val effectiveMessage = blockReasonText?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.app_limit_exclusive_block_message, appName)
+        currentAppBlockReason = effectiveMessage
 
         if (appBlockerView != null) {
             updateAppBlockerCountdown(remainingSeconds)
+            tvAppBlockerMessage?.text = effectiveMessage
             return
         }
 
         val density = context.resources.displayMetrics.density
 
-        val container = object : LinearLayout(context) {
+        val scrollWrapper = object : ScrollView(context) {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
                 if (event?.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     onHomeClicked()
                     return true
                 }
-                return true
+                return super.dispatchKeyEvent(event)
             }
         }.apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            isFillViewport = true
             setBackgroundColor(Color.parseColor("#FA080C10"))
-            setPadding((28 * density).toInt(), (32 * density).toInt(), (28 * density).toInt(), (32 * density).toInt())
-            isClickable = true
             isFocusable = true
             isFocusableInTouchMode = true
-            setOnTouchListener { _, _ -> true }
+        }
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding((28 * density).toInt(), (32 * density).toInt(), (28 * density).toInt(), (32 * density).toInt())
+            isClickable = true
         }
 
         val tagTv = TextView(context).apply {
@@ -721,8 +681,8 @@ class CuraOverlayManager(private val context: Context) {
             setImageResource(R.drawable.cura_peeking_chibi)
             adjustViewBounds = true
             layoutParams = LinearLayout.LayoutParams(
-                (130 * density).toInt(),
-                (130 * density).toInt()
+                (120 * density).toInt(),
+                (120 * density).toInt()
             ).apply {
                 topMargin = (8 * density).toInt()
                 bottomMargin = (12 * density).toInt()
@@ -738,7 +698,7 @@ class CuraOverlayManager(private val context: Context) {
         }
 
         val messageTv = TextView(context).apply {
-            text = context.getString(R.string.app_limit_exclusive_block_message, appName)
+            text = effectiveMessage
             setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
             textSize = 13.5f
             gravity = Gravity.CENTER
@@ -748,9 +708,10 @@ class CuraOverlayManager(private val context: Context) {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = (8 * density).toInt()
-                bottomMargin = (24 * density).toInt()
+                bottomMargin = (20 * density).toInt()
             }
         }
+        tvAppBlockerMessage = messageTv
 
         val btnHome = Button(context).apply {
             text = context.getString(R.string.app_limit_btn_go_home)
@@ -770,36 +731,20 @@ class CuraOverlayManager(private val context: Context) {
             }
         }
 
-        val emergencyBtn = Button(context).apply {
-            text = "5秒長押しで緊急解除"
-            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-            setBackgroundColor(Color.parseColor("#20FFFFFF"))
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setPadding((16 * density).toInt(), (8 * density).toInt(), (16 * density).toInt(), (8 * density).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnTouchListener { _, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        emergencyPressStartTime = System.currentTimeMillis()
-                        isEmergencyPressing = true
-                        mainHandler.post(appBlockerEmergencyRunnable)
-                        true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        isEmergencyPressing = false
-                        mainHandler.removeCallbacks(appBlockerEmergencyRunnable)
-                        text = "5秒長押しで緊急解除"
-                        true
-                    }
-                    else -> false
+        val gatekeeperSection = buildUnlockGatekeeperSection(
+            density = density,
+            isAppBlock = true,
+            targetPackage = packageName,
+            targetAppName = appName,
+            blockReason = effectiveMessage,
+            onApproved = { graceMinutes ->
+                val pkg = currentBlockedPackage
+                hideAppExclusiveBlock()
+                if (pkg != null) {
+                    onAppEmergencyUnlockListener?.invoke(pkg, graceMinutes)
                 }
             }
-        }
-        btnAppBlockerEmergency = emergencyBtn
+        )
 
         container.addView(tagTv)
         container.addView(countdownTv)
@@ -807,9 +752,23 @@ class CuraOverlayManager(private val context: Context) {
         container.addView(titleTv)
         container.addView(messageTv)
         container.addView(btnHome)
-        container.addView(emergencyBtn)
+        container.addView(gatekeeperSection)
+        scrollWrapper.addView(container)
 
-        val blockerParams = WindowManager.LayoutParams(
+        val blockerParams = createBlockerLayoutParams()
+        appBlockerView = scrollWrapper
+
+        try {
+            windowManager.addView(scrollWrapper, blockerParams)
+            scrollWrapper.requestFocus()
+        } catch (_: Exception) {
+            appBlockerView = null
+            currentBlockedPackage = null
+        }
+    }
+
+    private fun createBlockerLayoutParams(): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -819,22 +778,337 @@ class CuraOverlayManager(private val context: Context) {
                 WindowManager.LayoutParams.TYPE_PHONE
             },
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
+            @Suppress("DEPRECATION")
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+    }
+
+    /**
+     * 共通の解除申請ゲートキーパーUIビルダー
+     */
+    private fun buildUnlockGatekeeperSection(
+        density: Float,
+        isAppBlock: Boolean,
+        targetPackage: String?,
+        targetAppName: String,
+        blockReason: String,
+        onApproved: (Int) -> Unit
+    ): LinearLayout {
+        val state = unlockGatekeeperStateProvider?.invoke() ?: UnlockGatekeeperUiState()
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (8 * density).toInt()
+            }
         }
 
-        appBlockerView = container
+        if (state.isStrictMode) {
+            val strictTv = TextView(context).apply {
+                text = context.getString(R.string.unlock_strict_locked_notice)
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                gravity = Gravity.CENTER
+            }
+            wrapper.addView(strictTv)
+            return wrapper
+        }
 
+        if (state.remainingUnlocks <= 0) {
+            val exhaustedTv = TextView(context).apply {
+                text = context.getString(R.string.unlock_quota_exhausted_notice)
+                setTextColor(ContextCompat.getColor(context, R.color.accent_amber))
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                gravity = Gravity.CENTER
+            }
+            wrapper.addView(exhaustedTv)
+            return wrapper
+        }
+
+        val btnOpenRequest = Button(context).apply {
+            text = context.getString(R.string.unlock_request_button, state.remainingUnlocks)
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setBackgroundColor(Color.parseColor("#22FFFFFF"))
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+        }
+
+        val formPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#182230"))
+            setPadding((14 * density).toInt(), (14 * density).toInt(), (14 * density).toInt(), (14 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (10 * density).toInt()
+            }
+        }
+
+        val guideTv = TextView(context).apply {
+            text = if (state.isAiConfigured) {
+                "AI審査: 本当に必要な具体的理由（${UnlockGatekeeperManager.MIN_REASON_LENGTH_AI}文字以上）を入力してください。衝動的な理由は却下されます。"
+            } else {
+                "ローカル厳格審査: ${UnlockGatekeeperManager.MIN_REASON_LENGTH_LOCAL}文字以上の理由と確認フレーズ入力、${UnlockGatekeeperManager.LOCAL_WAIT_SECONDS}秒待機が必要です。"
+            }
+            setTextColor(ContextCompat.getColor(context, R.color.accent_cyan))
+            textSize = 11f
+            setLineSpacing(3f * density, 1f)
+        }
+
+        val etReason = EditText(context).apply {
+            hint = "例: 取引先へ到着時刻を連絡するためマップを確認したい"
+            setHintTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            textSize = 12.5f
+            minLines = 2
+            maxLines = 4
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (8 * density).toInt()
+            }
+        }
+
+        val tvPhraseLabel = TextView(context).apply {
+            text = "確認フレーズ「${UnlockGatekeeperManager.LOCAL_REQUIRED_PHRASE}」を入力:"
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            textSize = 10.5f
+            visibility = if (state.isAiConfigured) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (8 * density).toInt()
+            }
+        }
+
+        val etPhrase = EditText(context).apply {
+            hint = UnlockGatekeeperManager.LOCAL_REQUIRED_PHRASE
+            setHintTextColor(Color.parseColor("#558B949E"))
+            setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            textSize = 12f
+            isSingleLine = true
+            visibility = if (state.isAiConfigured) View.GONE else View.VISIBLE
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (4 * density).toInt()
+            }
+        }
+
+        val tvWaitProgress = TextView(context).apply {
+            text = "衝動防止待機: 0 / ${UnlockGatekeeperManager.LOCAL_WAIT_SECONDS}秒"
+            setTextColor(ContextCompat.getColor(context, R.color.accent_amber))
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            visibility = if (state.isAiConfigured) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (8 * density).toInt()
+            }
+        }
+
+        val tvStatus = TextView(context).apply {
+            setTextColor(ContextCompat.getColor(context, R.color.accent_crimson))
+            textSize = 11f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (8 * density).toInt()
+            }
+        }
+
+        var formOpenedAtMs = 0L
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (10 * density).toInt()
+            }
+        }
+
+        val btnCancel = Button(context).apply {
+            text = "閉じる"
+            setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+            setBackgroundColor(Color.parseColor("#21262D"))
+            textSize = 11.5f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * density).toInt()
+            }
+            setOnClickListener {
+                cancelUnlockWaitTicker(isAppBlock)
+                hideKeyboard(etReason)
+                formPanel.visibility = View.GONE
+                btnOpenRequest.visibility = View.VISIBLE
+            }
+        }
+
+        val btnSubmit = Button(context).apply {
+            text = if (state.isAiConfigured) "AI審査へ送信" else "解除申請を送信"
+            setTextColor(ContextCompat.getColor(context, R.color.bg_void))
+            setBackgroundColor(ContextCompat.getColor(context, R.color.accent_amber))
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f)
+        }
+
+        btnSubmit.setOnClickListener {
+            val waitedSec = if (formOpenedAtMs > 0L) ((System.currentTimeMillis() - formOpenedAtMs) / 1000L).toInt() else 0
+            val submission = UnlockSubmission(
+                isAppBlock = isAppBlock,
+                targetPackage = targetPackage,
+                targetAppName = targetAppName,
+                blockReason = blockReason,
+                reasonText = etReason.text?.toString().orEmpty(),
+                phraseText = etPhrase.text?.toString().orEmpty(),
+                waitedSeconds = waitedSec
+            )
+
+            btnSubmit.isEnabled = false
+            btnSubmit.text = "審査中..."
+            tvStatus.visibility = View.VISIBLE
+            tvStatus.setTextColor(ContextCompat.getColor(context, R.color.accent_cyan))
+            tvStatus.text = "申請内容を確認しています..."
+
+            val listener = onUnlockSubmissionListener
+            if (listener == null) {
+                btnSubmit.isEnabled = true
+                btnSubmit.text = if (state.isAiConfigured) "AI審査へ送信" else "解除申請を送信"
+                tvStatus.setTextColor(ContextCompat.getColor(context, R.color.accent_crimson))
+                tvStatus.text = "現在審査サービスに接続できません"
+                return@setOnClickListener
+            }
+
+            listener.invoke(submission) { result ->
+                mainHandler.post {
+                    val stillValid = if (isAppBlock) {
+                        isAppExclusiveBlockShowing && currentBlockedPackage == targetPackage
+                    } else {
+                        isBlockerShowing
+                    }
+                    if (!stillValid) return@post
+
+                    btnSubmit.isEnabled = true
+                    btnSubmit.text = if (state.isAiConfigured) "AI審査へ送信" else "解除申請を送信"
+                    if (result.approved) {
+                        cancelUnlockWaitTicker(isAppBlock)
+                        hideKeyboard(etReason)
+                        onApproved(result.graceMinutes.coerceAtLeast(1))
+                    } else {
+                        tvStatus.visibility = View.VISIBLE
+                        tvStatus.setTextColor(ContextCompat.getColor(context, R.color.accent_crimson))
+                        tvStatus.text = result.message
+                    }
+                }
+            }
+        }
+
+        btnOpenRequest.setOnClickListener {
+            val latestState = unlockGatekeeperStateProvider?.invoke() ?: state
+            if (latestState.rejectionCooldownSec > 0) {
+                btnOpenRequest.text = "再申請まで ${latestState.rejectionCooldownSec}秒待機"
+                return@setOnClickListener
+            }
+            formOpenedAtMs = System.currentTimeMillis()
+            btnOpenRequest.visibility = View.GONE
+            formPanel.visibility = View.VISIBLE
+            tvStatus.visibility = View.GONE
+            etReason.requestFocus()
+            showKeyboard(etReason)
+
+            if (!latestState.isAiConfigured) {
+                startUnlockWaitTicker(isAppBlock, formOpenedAtMs, tvWaitProgress)
+            }
+        }
+
+        btnRow.addView(btnCancel)
+        btnRow.addView(btnSubmit)
+
+        formPanel.addView(guideTv)
+        formPanel.addView(etReason)
+        formPanel.addView(tvPhraseLabel)
+        formPanel.addView(etPhrase)
+        formPanel.addView(tvWaitProgress)
+        formPanel.addView(tvStatus)
+        formPanel.addView(btnRow)
+
+        wrapper.addView(btnOpenRequest)
+        wrapper.addView(formPanel)
+        return wrapper
+    }
+
+    private fun startUnlockWaitTicker(isAppBlock: Boolean, openedAtMs: Long, tvWait: TextView) {
+        cancelUnlockWaitTicker(isAppBlock)
+        val runnable = object : Runnable {
+            override fun run() {
+                val elapsed = ((System.currentTimeMillis() - openedAtMs) / 1000L).toInt()
+                val target = UnlockGatekeeperManager.LOCAL_WAIT_SECONDS
+                if (elapsed >= target) {
+                    tvWait.text = "衝動防止待機: 完了 (送信可能)"
+                    tvWait.setTextColor(ContextCompat.getColor(context, R.color.accent_lime))
+                } else {
+                    tvWait.text = "衝動防止待機: $elapsed / ${target}秒"
+                    tvWait.setTextColor(ContextCompat.getColor(context, R.color.accent_amber))
+                    mainHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        if (isAppBlock) {
+            appUnlockWaitRunnable = runnable
+        } else {
+            screenUnlockWaitRunnable = runnable
+        }
+        mainHandler.post(runnable)
+    }
+
+    private fun cancelUnlockWaitTicker(isAppBlock: Boolean) {
+        if (isAppBlock) {
+            appUnlockWaitRunnable?.let { mainHandler.removeCallbacks(it) }
+            appUnlockWaitRunnable = null
+        } else {
+            screenUnlockWaitRunnable?.let { mainHandler.removeCallbacks(it) }
+            screenUnlockWaitRunnable = null
+        }
+    }
+
+    private fun showKeyboard(view: View) {
         try {
-            windowManager.addView(container, blockerParams)
-            container.requestFocus()
-        } catch (_: Exception) {
-            appBlockerView = null
-            currentBlockedPackage = null
-        }
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        } catch (_: Exception) {}
+    }
+
+    private fun hideKeyboard(view: View) {
+        try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (_: Exception) {}
     }
 
     fun updateAppBlockerCountdown(remainingSeconds: Int) {
@@ -844,8 +1118,9 @@ class CuraOverlayManager(private val context: Context) {
     }
 
     fun hideAppExclusiveBlock() {
-        mainHandler.removeCallbacks(appBlockerEmergencyRunnable)
+        cancelUnlockWaitTicker(isAppBlock = true)
         appBlockerView?.let {
+            hideKeyboard(it)
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {}
@@ -853,16 +1128,13 @@ class CuraOverlayManager(private val context: Context) {
         appBlockerView = null
         currentBlockedPackage = null
         tvAppBlockerCountdown = null
-        btnAppBlockerEmergency = null
+        tvAppBlockerMessage = null
     }
 
     fun stopThirtySecondBlock() {
         stopScreenBlock()
     }
 
-    /**
-     * ゲーム中や指定アプリ使用時に「半透明＋当たり判定なし（タッチ透過）」を切り替える
-     */
     private fun applyGhostModeState(isGhost: Boolean) {
         val view = overlayView ?: return
         val lp = params ?: return
@@ -871,18 +1143,17 @@ class CuraOverlayManager(private val context: Context) {
             currentGhostMode = isGhost
             lp.flags = if (isGhost) {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             } else {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
             }
             try {
                 windowManager.updateViewLayout(view, lp)
             } catch (_: Exception) {}
         }
 
-        // ゴーストモード時はボタンや詳細トグルを非表示にして背面を透過、通常時は表示
         btnBalloonBlock30s?.visibility = if (isGhost) View.GONE else View.VISIBLE
         val isSleepAvailable = !isGhost && DailyGoalManager.isSleepBlockAvailable()
         btnBalloonSleep1h?.visibility = if (isSleepAvailable) View.VISIBLE else View.GONE
@@ -905,6 +1176,19 @@ class CuraOverlayManager(private val context: Context) {
         }
     }
 
+    /**
+     * スマート停止ポリシーやGemini AIからの警告吹き出しを表示する
+     */
+    fun showSmartAlertBalloon(headerTag: String, message: String, autoHideSec: Int = 10) {
+        mainHandler.post {
+            if (overlayView == null || isBlockerShowing || isAppExclusiveBlockShowing) return@post
+            tvBalloonRuleTag?.text = "[$headerTag]"
+            tvBalloonDialogue?.text = message
+            setDetailsExpanded(expanded = false, animate = false)
+            showBalloon(autoHideSec = if (currentGhostMode) 6 else autoHideSec)
+        }
+    }
+
     private fun hideBalloon() {
         mainHandler.removeCallbacks(autoHideRunnable)
         setDetailsExpanded(expanded = false, animate = false)
@@ -912,13 +1196,6 @@ class CuraOverlayManager(private val context: Context) {
         isBalloonVisible = false
     }
 
-    /**
-     * トラッカーからの状態更新を受け取り、
-     * 1) ゲーム等の半透明・当たり判定なしモード制御
-     * 2) 常時表示行（アプリ名＋画面連続時間）および詳細枠（1日アプリ累計・1日スマホ累計・上限警告）の更新
-     * 3) アプリ5分ごと・画面5分ごとのメッセージ表示
-     * を実行する
-     */
     fun updateState(
         packageName: String? = null,
         appName: String,
@@ -930,7 +1207,8 @@ class CuraOverlayManager(private val context: Context) {
         isGhostMode: Boolean = false,
         remainingBudgetMinutes: Long? = null,
         savingsMinutes: Long = 0L,
-        templateName: String? = null
+        templateName: String? = null,
+        todayGoalSeconds: Long = 0L
     ) {
         mainHandler.post {
             if (overlayView == null) return@post
@@ -951,41 +1229,53 @@ class CuraOverlayManager(private val context: Context) {
             lastTodayAppSeconds = todayAppDurationSec
             lastContinuousScreenSeconds = screenSecondsTotal
             lastTodayTotalPhoneSeconds = todayTotalPhoneDurationSec
+            lastTodayGoalSeconds = todayGoalSeconds
 
             val modeSuffix = if (isGhostMode) " [透過]" else ""
             val appDayStr = TimelineGraphCalculator.formatDurationClean(todayAppDurationSec)
             val screenContStr = TimelineGraphCalculator.formatDurationClean(screenSecondsTotal)
             val phoneDayStr = TimelineGraphCalculator.formatDurationClean(todayTotalPhoneDurationSec)
 
-            // 1. 常時表示要素の更新（ヘッダー、アプリ名、画面連続時間）
             tvBalloonAppName?.text = "$appName$modeSuffix"
             tvBalloonRuleTag?.text = "[${activeRule.name}]"
             tvBalloonContinuousDuration?.text = "画面連続: $screenContStr"
 
-            // 2. タップ開閉する詳細データ枠の更新（1日のアプリ累計、1日のスマホ累計、上限警告）
             tvBalloonAppDayTotal?.text = "1日のアプリ累計: $appDayStr"
-            tvBalloonPhoneDayTotal?.text = "1日のスマホ累計: $phoneDayStr"
+            if (todayGoalSeconds > 0L) {
+                val goalStr = TimelineGraphCalculator.formatDurationClean(todayGoalSeconds)
+                val pct = ((todayTotalPhoneDurationSec * 100L) / todayGoalSeconds).toInt()
+                tvBalloonPhoneDayTotal?.text = "1日のスマホ累計: $phoneDayStr / 目標$goalStr ($pct%)"
+            } else {
+                tvBalloonPhoneDayTotal?.text = "1日のスマホ累計: $phoneDayStr"
+            }
 
-            if (isExceeded) {
+            if (isExceeded || (todayGoalSeconds > 0L && todayTotalPhoneDurationSec >= todayGoalSeconds)) {
                 tvBalloonAlertWarning?.visibility = View.VISIBLE
-                tvBalloonAlertWarning?.text = "連続上限（${activeRule.maxContinuousMinutes}分）超過"
+                tvBalloonAlertWarning?.text = if (todayGoalSeconds > 0L && todayTotalPhoneDurationSec >= todayGoalSeconds) {
+                    "本日の使用目標を超過しています"
+                } else {
+                    "連続上限（${activeRule.maxContinuousMinutes}分）超過"
+                }
                 tvBalloonContinuousDuration?.setTextColor(ContextCompat.getColor(context, R.color.accent_crimson))
             } else {
                 tvBalloonAlertWarning?.visibility = View.GONE
                 tvBalloonContinuousDuration?.setTextColor(ContextCompat.getColor(context, R.color.accent_lime))
             }
 
-            // 1. アプリ単体の5分ごと判定（5分, 10分, 15分...）
             val appTriggered = if (!isBuffer && !packageName.isNullOrBlank()) {
                 limitManager.shouldTriggerAppFiveMinuteReminder(packageName, appMinutes)
             } else {
                 false
             }
 
-            // 2. 画面全体の5分ごと判定（5分, 10分, 15分...）
             val screenTriggered = limitManager.shouldTriggerScreenFiveMinuteReminder(screenMinutes)
 
             if (appTriggered || screenTriggered) {
+                val remainMin = if (todayGoalSeconds > 0L) {
+                    ((todayGoalSeconds - todayTotalPhoneDurationSec).coerceAtLeast(0L)) / 60L
+                } else {
+                    remainingBudgetMinutes ?: 0L
+                }
                 val messages = mutableListOf<String>()
                 if (appTriggered) {
                     messages.add(
@@ -993,7 +1283,7 @@ class CuraOverlayManager(private val context: Context) {
                             appName = appName,
                             appMinutes = appMinutes,
                             screenMinutes = screenMinutes,
-                            remainingBudgetMinutes = remainingBudgetMinutes ?: 0L,
+                            remainingBudgetMinutes = remainMin,
                             todayAppSeconds = todayAppDurationSec,
                             continuousScreenSeconds = screenSecondsTotal,
                             todayTotalPhoneSeconds = todayTotalPhoneDurationSec
@@ -1006,7 +1296,7 @@ class CuraOverlayManager(private val context: Context) {
                             appName = appName,
                             appMinutes = appMinutes,
                             screenMinutes = screenMinutes,
-                            remainingBudgetMinutes = remainingBudgetMinutes ?: 0L,
+                            remainingBudgetMinutes = remainMin,
                             todayAppSeconds = todayAppDurationSec,
                             continuousScreenSeconds = screenSecondsTotal,
                             todayTotalPhoneSeconds = todayTotalPhoneDurationSec
@@ -1019,15 +1309,15 @@ class CuraOverlayManager(private val context: Context) {
                 if (!isDetailsExpanded) {
                     tvBalloonDialogue?.text = messages.joinToString("\n")
                 }
-                // ボタンを押す余裕があるよう10秒間表示（ゲーム透過時は6秒）
                 showBalloon(autoHideSec = if (isGhostMode) 6 else 10)
             }
         }
     }
 
     fun removeOverlay() {
-        mainHandler.removeCallbacks(autoHideRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         stopThirtySecondBlock()
+        hideAppExclusiveBlock()
         overlayView?.let {
             try {
                 windowManager.removeView(it)
