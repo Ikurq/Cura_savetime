@@ -92,11 +92,14 @@ jobs:
           tag_name: v${{ env.APP_VERSION }}
           name: "Cura:WatchYou v${{ env.APP_VERSION }}"
           body: |
-            ### Fixed
-            - 複数スレッド（高速監視コルーチン、メインスレッドUI更新、レシーバー）からの並行アクセスにより発生していた ConcurrentModificationException クラッシュを完全解消
-            - UsageSessionTracker のすべての可変コレクションを完全スレッドセーフ（排他制御）化
-            - 150ms高速ループによるブロックオーバーレイの Handler.post 連打を抑止し、UIフリーズおよび WindowManager レースコンディションを防止
-            - 常駐オーバーレイ表示（showOverlay）およびドラッグ移動時の WindowManager 例外ハンドリング漏れを修正
-            - UsageStatsManager.queryEvents の例外発生時におけるフェイルセーフ保護を追加
+            ### Added
+            - 過去7〜14日間の論理日（04:00〜翌04:00）別スマホ使用量履歴、7日平均比較、日次予算消化ペース管理を追加
+            - 毎日の使用量・アプリ別7日平均比・深夜帯に応じて段階的に制限を発動するスマート停止ポリシーを追加
+            - Gemini API（設定任意）による自律停止判定、日次目標・アプリ上限のAI診断最適化、解除理由審査を追加
+            - アプリ別利用制限に「1日累計上限時間」設定を追加
+
+            ### Changed
+            - ブロック画面の「5秒長押しで緊急解除」を廃止し、厳格ロックモードまたは1日2回までの理由審査・高摩擦待機ゲートキーパーへ移行
+            - ユーザー補助サービス（AccessibilityService）を削除し、UsageStatsManager の確認周期を省電力化（通常2秒周期・ブロック中0.5秒周期）
           fail_on_unmatched_files: true
           files: app/build/outputs/apk/debug/*.apk
